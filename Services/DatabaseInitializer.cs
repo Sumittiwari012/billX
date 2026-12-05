@@ -816,7 +816,9 @@ namespace MyWPFCRUDApp.Services
 { "add_unique_username_store_on_muser",
   "ALTER TABLE MUser ADD UNIQUE KEY UQ_MUser_UserName_Store (UserName, StoreId);" },
 { "add_openingstock_to_mproducts",
-  "ALTER TABLE MProducts ADD COLUMN OpeningStock DOUBLE NULL DEFAULT 0;" }
+  "ALTER TABLE MProducts ADD COLUMN OpeningStock DOUBLE NULL DEFAULT 0;" },
+{ "add_iscancelled_to_customerreturnmaster",
+  "ALTER TABLE MCustomerReturnMaster ADD COLUMN IsCancelled TINYINT(1) NOT NULL DEFAULT 0;" }
  
 
 
