@@ -1,196 +1,180 @@
-﻿using MySql.Data.MySqlClient;
-using MyWPFCRUDApp.Models;
-using System;
+﻿using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
+using MyWPFCRUDApp.Models;
 
 namespace MyWPFCRUDApp.Services
 {
+    /// <summary>
+    /// Company details, now read and written through the cloud API (CompanyInfoController)
+    /// instead of straight SQL. The public methods keep the same names and signatures as before,
+    /// so the rest of the WPF app does not change.
+    ///
+    ///   InsertCompany      POST   api/CompanyInfo/Create
+    ///   GetCompanyInfo     GET    api/CompanyInfo/GetAll
+    ///   UpdateCompanyInfo  PUT    api/CompanyInfo/Update/{id}
+    ///   DeleteCompany      DELETE api/CompanyInfo/Delete/{id}
+    ///
+    /// When Insert / Update / Delete return false, LastError holds the reason from the server
+    /// (for example "GST number is not in a valid format"), so the screen can show it.
+    /// GetCompanyInfo throws an InvalidOperationException if the server cannot be reached or refuses.
+    /// </summary>
     public class CompanyService
     {
-        private string Con => DatabaseHelper.ConnectionString;
-        // ─── CREATE ───────────────────────────────────────────────
+        private const string ApiBase = "https://gripstyleapi.runasp.net"; // no trailing slash; move to settings if you like
 
+        private static readonly HttpClient Http = new HttpClient
+        {
+            BaseAddress = new Uri(ApiBase + "/"),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        /// <summary>Reason the last Insert / Update / Delete failed (empty when it worked).</summary>
+        public string LastError { get; private set; } = "";
+
+        // ─── CREATE ───────────────────────────────────────────────
         public bool InsertCompany(MCompanyInfo s)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MCompanyInfo (
-                CompanyName, OwnerName, Phone, Mobile, Email, Website, 
-                AddressLine1, AddressLine2, City, State, Pincode, 
-                GSTNumber, PANNumber, CINNumber, IECCode, 
-                LogoPath, InvoiceStartNumber, ShowLogoOnInvoice, InvoiceFooterNote, 
-                BankName, Branch, AccountNumber, IFSCCode,
-                CreatedBy, ModifiedBy
-            ) 
-            VALUES (
-                @CompanyName, @OwnerName, @Phone, @Mobile, @Email, @Website, 
-                @AddressLine1, @AddressLine2, @City, @State, @Pincode, 
-                @GSTNumber, @PANNumber, @CINNumber, @IECCode, 
-                @LogoPath, @InvoiceStartNumber, @ShowLogoOnInvoice, @InvoiceFooterNote, 
-                @BankName, @Branch, @AccountNumber, @IFSCCode,
-                @CreatedBy, @ModifiedBy
-            )";
-
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@CompanyName", s.CompanyName);
-            cmd.Parameters.AddWithValue("@OwnerName", s.OwnerName);
-            cmd.Parameters.AddWithValue("@Phone", s.Phone);
-            cmd.Parameters.AddWithValue("@Mobile", s.Mobile);
-            cmd.Parameters.AddWithValue("@Email", s.Email);
-            cmd.Parameters.AddWithValue("@Website", s.Website);
-            cmd.Parameters.AddWithValue("@AddressLine1", s.AddressLine1);
-            cmd.Parameters.AddWithValue("@AddressLine2", s.AddressLine2);
-            cmd.Parameters.AddWithValue("@City", s.City);
-            cmd.Parameters.AddWithValue("@State", s.State);
-            cmd.Parameters.AddWithValue("@Pincode", s.Pincode);
-            cmd.Parameters.AddWithValue("@GSTNumber", s.GSTNumber);
-            cmd.Parameters.AddWithValue("@PANNumber", s.PANNumber);
-            cmd.Parameters.AddWithValue("@CINNumber", s.CINNumber);
-            cmd.Parameters.AddWithValue("@IECCode", s.IECCode);
-            cmd.Parameters.AddWithValue("@LogoPath", s.LogoPath);
-            cmd.Parameters.AddWithValue("@InvoiceStartNumber", s.InvoiceStartNumber);
-            cmd.Parameters.AddWithValue("@ShowLogoOnInvoice", s.ShowLogoOnInvoice);
-            cmd.Parameters.AddWithValue("@InvoiceFooterNote", s.InvoiceFooterNote);
-            cmd.Parameters.AddWithValue("@BankName", s.BankName);
-            cmd.Parameters.AddWithValue("@Branch", s.Branch);
-            cmd.Parameters.AddWithValue("@AccountNumber", s.AccountNumber);
-            cmd.Parameters.AddWithValue("@IFSCCode", s.IFSCCode);
-            cmd.Parameters.AddWithValue("@CreatedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@ModifiedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@CreatedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@ModifiedBy", "");
-           
-            return cmd.ExecuteNonQuery() > 0;
+            var body = ToRequest(s, "ADMIN");
+            return Run(() => SendAsync(HttpMethod.Post, "api/CompanyInfo/Create", body));
         }
 
         // ─── READ ─────────────────────────────────────────────────
         public List<MCompanyInfo> GetCompanyInfo()
         {
-            var list = new List<MCompanyInfo>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var cmd = new MySqlCommand("SELECT * FROM MCompanyInfo", conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new MCompanyInfo
-                {
-                    Id = reader.GetInt32("Id"),
-                    CompanyName = reader.GetString("CompanyName"),
-                    OwnerName = reader.GetString("OwnerName"),
-                    Phone = reader.GetString("Phone"),
-                    Mobile = reader.GetString("Mobile"),
-                    Email = reader.GetString("Email"),
-                    Website = reader.GetString("Website"),
-                    AddressLine1 = reader.GetString("AddressLine1"),
-                    AddressLine2 = reader.GetString("AddressLine2"),
-                    City = reader.GetString("City"),
-                    State = reader.GetString("State"),
-                    Pincode = reader.GetString("Pincode"),
-                    GSTNumber = reader.GetString("GSTNumber"),
-                    PANNumber = reader.GetString("PANNumber"),
-                    CINNumber = reader.GetString("CINNumber"),
-                    IECCode = reader.GetString("IECCode"),
-                    LogoPath = reader.GetString("LogoPath"),
-                    InvoiceStartNumber = reader.GetInt32("InvoiceStartNumber"),
-                    ShowLogoOnInvoice = reader.GetBoolean("ShowLogoOnInvoice"),
-                    InvoiceFooterNote = reader.GetString("InvoiceFooterNote"),
-                    BankName = reader.GetString("BankName"),
-                    Branch = reader.GetString("Branch"),
-                    AccountNumber = reader.GetString("AccountNumber"),
-                    IFSCCode = reader.GetString("IFSCCode"),
-                    
-                });
-            }
-            return list;
+            return Run(GetAllAsync);
         }
 
         // ─── UPDATE ───────────────────────────────────────────────
         public bool UpdateCompanyInfo(MCompanyInfo company)
         {
-            using var conn = new MySqlConnection(Con);
-            var sql = @"UPDATE MCompanyInfo SET 
-                CompanyName = @CompanyName, 
-                OwnerName = @OwnerName, 
-                Phone = @Phone, 
-                Mobile = @Mobile, 
-                Email = @Email, 
-                Website = @Website, 
-                AddressLine1 = @AddressLine1, 
-                AddressLine2 = @AddressLine2, 
-                City = @City, 
-                State = @State, 
-                Pincode = @Pincode, 
-                GSTNumber = @GSTNumber, 
-                PANNumber = @PANNumber, 
-                CINNumber = @CINNumber, 
-                IECCode = @IECCode, 
-                LogoPath = @LogoPath, 
-                InvoiceStartNumber = @InvoiceStartNumber, 
-                ShowLogoOnInvoice = @ShowLogoOnInvoice, 
-                InvoiceFooterNote = @InvoiceFooterNote, 
-                BankName = @BankName, 
-                Branch = @Branch, 
-                AccountNumber = @AccountNumber, 
-                IFSCCode = @IFSCCode,
-                ModifiedBy = @ModifiedBy,
-                ModifiedDate = CURRENT_TIMESTAMP
-            WHERE Id = @Id";
-
-            var cmd = new MySqlCommand(sql, conn);
-
-            // Primary Key for WHERE clause
-            cmd.Parameters.AddWithValue("@Id", company.Id);
-
-            // Basic Company Details
-            cmd.Parameters.AddWithValue("@CompanyName", company.CompanyName);
-            cmd.Parameters.AddWithValue("@OwnerName", (object)company.OwnerName ?? DBNull.Value);
-
-            // Contact & Address
-            cmd.Parameters.AddWithValue("@Phone", (object)company.Phone ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@Mobile", (object)company.Mobile ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@Email", (object)company.Email ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@Website", (object)company.Website ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@AddressLine1", (object)company.AddressLine1 ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@AddressLine2", (object)company.AddressLine2 ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@City", (object)company.City ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@State", (object)company.State ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@Pincode", (object)company.Pincode ?? DBNull.Value);
-
-            // Registration & Branding
-            cmd.Parameters.AddWithValue("@GSTNumber", (object)company.GSTNumber ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@PANNumber", (object)company.PANNumber ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@CINNumber", (object)company.CINNumber ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@IECCode", (object)company.IECCode ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@LogoPath", (object)company.LogoPath ?? DBNull.Value);
-
-            // Invoice & Bank
-            cmd.Parameters.AddWithValue("@InvoiceStartNumber", company.InvoiceStartNumber);
-            cmd.Parameters.AddWithValue("@ShowLogoOnInvoice", company.ShowLogoOnInvoice);
-            cmd.Parameters.AddWithValue("@InvoiceFooterNote", (object)company.InvoiceFooterNote ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@BankName", (object)company.BankName ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@Branch", (object)company.Branch ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@AccountNumber", (object)company.AccountNumber ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@IFSCCode", (object)company.IFSCCode ?? DBNull.Value);
-
-            // Audit Field
-            cmd.Parameters.AddWithValue("@ModifiedBy", company.modifiedBy);
-
-            conn.Open();
-            return cmd.ExecuteNonQuery() > 0;
+            var user = string.IsNullOrWhiteSpace(company.modifiedBy) ? "ADMIN" : company.modifiedBy;
+            var body = ToRequest(company, user);
+            return Run(() => SendAsync(HttpMethod.Put, $"api/CompanyInfo/Update/{company.Id}", body));
         }
 
         // ─── DELETE ───────────────────────────────────────────────
         public bool DeleteCompany(long id)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var cmd = new MySqlCommand("DELETE FROM MCompanyInfo WHERE Id=@id", conn);
-            cmd.Parameters.AddWithValue("@id", id);
-            return cmd.ExecuteNonQuery() > 0;
+            return Run(() => SendAsync(HttpMethod.Delete, $"api/CompanyInfo/Delete/{id}", null));
+        }
+
+        // ─── internals ────────────────────────────────────────────
+
+        // Runs the async call on a worker thread and waits for it. Doing it this way (instead of blocking
+        // on the UI thread directly) means the WPF window can never deadlock waiting for the response.
+        private static T Run<T>(Func<Task<T>> work) => Task.Run(work).GetAwaiter().GetResult();
+
+        private async Task<bool> SendAsync(HttpMethod method, string url, object body)
+        {
+            LastError = "";
+            try
+            {
+                using var request = new HttpRequestMessage(method, url);
+                if (body != null)
+                    request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+                using var response = await Http.SendAsync(request).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                    return true;
+
+                var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                LastError = ExtractMessage(text, (int)response.StatusCode);
+                return false;
+            }
+            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
+            {
+                LastError = "Cannot reach the server. Check your internet connection and try again.";
+                return false;
+            }
+        }
+
+        private async Task<List<MCompanyInfo>> GetAllAsync()
+        {
+            string text;
+            int status;
+            try
+            {
+                using var response = await Http.GetAsync("api/CompanyInfo/GetAll").ConfigureAwait(false);
+                status = (int)response.StatusCode;
+                text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    throw new InvalidOperationException(ExtractMessage(text, status));
+            }
+            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
+            {
+                throw new InvalidOperationException("Cannot reach the server. Check your internet connection and try again.", ex);
+            }
+
+            var list = new List<MCompanyInfo>();
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.TryGetProperty("companies", out var companies))
+            {
+                foreach (var item in companies.EnumerateArray())
+                {
+                    var company = JsonSerializer.Deserialize<MCompanyInfo>(item.GetRawText(), JsonOptions);
+                    if (company != null) list.Add(company);
+                }
+            }
+            return list;
+        }
+
+        // the fields the API expects (names are matched without regard to upper/lower case)
+        private static object ToRequest(MCompanyInfo c, string userName) => new
+        {
+            c.CompanyName,
+            c.OwnerName,
+            c.Phone,
+            c.Mobile,
+            c.Email,
+            c.Website,
+            c.AddressLine1,
+            c.AddressLine2,
+            c.City,
+            c.State,
+            c.Pincode,
+            c.GSTNumber,
+            c.PANNumber,
+            c.CINNumber,
+            c.IECCode,
+            c.LogoPath,
+            c.InvoiceStartNumber,
+            c.ShowLogoOnInvoice,
+            c.InvoiceFooterNote,
+            c.BankName,
+            c.Branch,
+            c.AccountNumber,
+            c.IFSCCode,
+            UserName = userName
+        };
+
+        // the API answers errors as { "message": "..." }; fall back to a plain description otherwise
+        private static string ExtractMessage(string body, int statusCode)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String)
+                        return m.GetString() ?? "";
+                    if (doc.RootElement.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String)
+                        return t.GetString() ?? "";
+                }
+            }
+            catch (JsonException)
+            {
+                // not JSON: use the generic text below
+            }
+            return $"The server returned an error ({statusCode}). Please try again.";
         }
     }
 }

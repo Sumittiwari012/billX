@@ -1,86 +1,128 @@
-﻿using MySql.Data.MySqlClient;
-using MyWPFCRUDApp.Models;
+﻿using MyWPFCRUDApp.Models;
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace MyWPFCRUDApp.Services
 {
     public class UnitService
     {
-        private string Con => DatabaseHelper.ConnectionString;
+        // Change to your API address (same value as in TaxService)
+        private const string BaseUrl = "https://gripstyleapi.runasp.net";
 
-        public bool InsertUnit(MUnit c)
+        // One shared HttpClient for the whole app (don't create one per call)
+        private static readonly HttpClient _http = new HttpClient(new SocketsHttpHandler
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MUnit (
-                UnitName
-            ) 
-            VALUES (
-                @UnitName
-            )";
-
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@UnitName", c.UnitName);
-            cmd.Parameters.AddWithValue("@createdDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@modifiedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@createdBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@modifiedBy", "");
-
-            return cmd.ExecuteNonQuery() > 0;
-        }
-        public List<MUnit> GetUnit()
+            UseProxy = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        })
         {
-            var list = new List<MUnit>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var cmd = new MySqlCommand("SELECT * FROM MUnit", conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            BaseAddress = new Uri(BaseUrl),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions _json = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        /// <summary>Message returned by the API (or the exception) for the last failed call.</summary>
+        public string? LastError { get; private set; }
+
+        // ───────────── async API (preferred) ─────────────
+
+        public async Task<bool> InsertUnitAsync(MUnit c)
+        {
+            try
             {
-                list.Add(new MUnit
-                {
-                    Id = reader.GetInt32("Id"),
-                    UnitName = reader.GetString("UnitName"),
-                });
+                var body = new { unitName = c.UnitName, userName = "ADMIN" };
+                using var res = await _http.PostAsJsonAsync("api/Unit/Create", body)
+                                           .ConfigureAwait(false);
+                return await HandleResult(res).ConfigureAwait(false);
             }
-            return list;
+            catch (Exception ex) { LastError = ex.Message; return false; }
         }
-        public bool UpdateUnit(MUnit c)
+
+        public async Task<List<MUnit>> GetUnitAsync()
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"UPDATE MUnit SET 
-                UnitName = @UnitName, 
-                
-                ModifiedBy = @ModifiedBy,
-                ModifiedDate = CURRENT_TIMESTAMP
-            WHERE Id = @Id";
+            try
+            {
+                using var res = await _http.GetAsync("api/Unit/GetAll").ConfigureAwait(false);
+                if (!await HandleResult(res).ConfigureAwait(false))
+                    return new List<MUnit>();
 
-            var cmd = new MySqlCommand(sql, conn);
-
-            // Primary Key for WHERE clause
-            cmd.Parameters.AddWithValue("@Id", c.Id);
-
-            // Basic Company Details
-            cmd.Parameters.AddWithValue("@UnitName", c.UnitName);
-
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-
-            return cmd.ExecuteNonQuery() > 0;
+                var json = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var data = JsonSerializer.Deserialize<GetAllResponse>(json, _json);
+                return data?.Units ?? new List<MUnit>();
+            }
+            catch (Exception ex) { LastError = ex.Message; return new List<MUnit>(); }
         }
-        public bool DeleteUnit(long Id)
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"DELETE FROM MUnit WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", Id);
 
-            return cmd.ExecuteNonQuery() > 0;
+        public async Task<bool> UpdateUnitAsync(MUnit c)
+        {
+            try
+            {
+                var body = new { unitName = c.UnitName, userName = "ADMIN" };
+                using var res = await _http.PutAsJsonAsync($"api/Unit/Update/{c.Id}", body)
+                                           .ConfigureAwait(false);
+                return await HandleResult(res).ConfigureAwait(false);
+            }
+            catch (Exception ex) { LastError = ex.Message; return false; }
+        }
+
+        public async Task<bool> DeleteUnitAsync(long id)
+        {
+            try
+            {
+                using var res = await _http.DeleteAsync($"api/Unit/Delete/{id}")
+                                           .ConfigureAwait(false);
+                return await HandleResult(res).ConfigureAwait(false);
+            }
+            catch (Exception ex) { LastError = ex.Message; return false; }
+        }
+
+        // ───────────── sync wrappers (same signatures as before, so existing callers still compile) ─────────────
+        // Task.Run avoids UI-thread deadlocks. Prefer the Async versions in new code.
+
+        public bool InsertUnit(MUnit c) => Task.Run(() => InsertUnitAsync(c)).GetAwaiter().GetResult();
+        public List<MUnit> GetUnit() => Task.Run(() => GetUnitAsync()).GetAwaiter().GetResult();
+        public bool UpdateUnit(MUnit c) => Task.Run(() => UpdateUnitAsync(c)).GetAwaiter().GetResult();
+        public bool DeleteUnit(long id) => Task.Run(() => DeleteUnitAsync(id)).GetAwaiter().GetResult();
+
+        // ───────────── helpers ─────────────
+
+        private async Task<bool> HandleResult(HttpResponseMessage res)
+        {
+            if (res.IsSuccessStatusCode)
+            {
+                LastError = null;
+                return true;
+            }
+
+            // API returns { "message": "..." } for 400 / 404 / 409
+            try
+            {
+                var text = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(text);
+                LastError = doc.RootElement.TryGetProperty("message", out var m)
+                    ? m.GetString()
+                    : $"Request failed ({(int)res.StatusCode}).";
+            }
+            catch
+            {
+                LastError = $"Request failed ({(int)res.StatusCode} {res.ReasonPhrase}).";
+            }
+            return false;
+        }
+
+        // Matches: { "count": 2, "units": [ { "id":1, "unitName":"Kg", ... } ] }
+        private class GetAllResponse
+        {
+            public int Count { get; set; }
+            public List<MUnit> Units { get; set; } = new();
         }
     }
 }
