@@ -14,6 +14,15 @@ namespace MyWPFCRUDApp.Services
     /// login/logout, godown/store stock tables, product Rack values, and
     /// product-quantity rows from the cloud database into the local database.
     ///
+    /// CLOUD-OWNED REFERENCE TABLES: MCompanyInfo, MCategory, MSubCategory and
+    /// MTaxCategory are managed in the cloud and are only ever PULLED, never
+    /// pushed from this terminal. For these four tables every cloud row is
+    /// mirrored locally by Id: rows missing locally are inserted, and rows that
+    /// already exist locally are updated to the cloud's values (so a renamed
+    /// category or an edited tax rate comes through). Nothing is deleted, so
+    /// products that still reference an older category / tax category id are
+    /// never orphaned.
+    ///
     /// ADDITIVE ONLY: for MCustomer / MCustomerPurchaseMaster /
     /// MCustomerPurchaseDetail / MCustomerPayment / MCustomerReturnMaster /
     /// MCustomerReturnDetail / MPettyCash / MLoginLogout and the godown/store
@@ -59,6 +68,20 @@ namespace MyWPFCRUDApp.Services
     /// </summary>
     public static class CloudPullService
     {
+        /// <summary>
+        /// Cloud-owned reference tables: pull only (never pushed from this
+        /// terminal). Mirrored by Id - missing rows are inserted, existing rows
+        /// are updated to the cloud's values, nothing is deleted. Listed
+        /// parent-before-child (MCategory before MSubCategory).
+        /// </summary>
+        private static readonly string[] MirroredTables =
+        {
+            "MCompanyInfo",
+            "MCategory",
+            "MSubCategory",
+            "MTaxCategory",
+        };
+
         /// <summary>
         /// Tables that are pulled additively (only rows missing locally, by Id,
         /// are inserted). Listed parent-before-child for FK-friendly insert order.
@@ -112,6 +135,15 @@ namespace MyWPFCRUDApp.Services
                 // but this keeps us from getting bitten later if the list order
                 // changes.
                 await SetForeignKeyChecksAsync(localConn, transaction, enabled: false, cancellationToken);
+
+                // ---- Cloud-owned reference tables: company info, category,
+                //      sub-category, tax category. Pull only, mirrored by Id. ----
+                foreach (var table in MirroredTables)
+                {
+                    progress?.Report($"Pulling {table}...");
+                    await MirrorTableFromCloudAsync(
+                        cloudConn, localConn, transaction, table, progress, cancellationToken);
+                }
 
                 // Rows newly inserted into the two detail tables, captured as we
                 // go, so we can compute quantity deltas from exactly those rows -
@@ -178,6 +210,106 @@ namespace MyWPFCRUDApp.Services
             MySqlConnection conn, MySqlTransaction tx, bool enabled, CancellationToken cancellationToken)
         {
             using var cmd = new MySqlCommand($"SET FOREIGN_KEY_CHECKS={(enabled ? 1 : 0)};", conn, tx);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// Mirrors one cloud-owned reference table (company info, category,
+        /// sub-category, tax category) into the local database, matched by Id.
+        /// Rows missing locally are inserted; rows that already exist locally are
+        /// updated to the cloud's values (every column except Id). Nothing is
+        /// ever deleted, so local rows that the cloud doesn't have, and any
+        /// product still pointing at them, are left alone. Only columns that
+        /// exist on both sides are copied.
+        /// </summary>
+        private static async Task MirrorTableFromCloudAsync(
+            MySqlConnection cloudConn,
+            MySqlConnection localConn,
+            MySqlTransaction localTx,
+            string table,
+            IProgress<string>? progress,
+            CancellationToken cancellationToken)
+        {
+            var cloudRows = new DataTable();
+            using (var adapter = new MySqlDataAdapter($"SELECT * FROM `{table}`;", cloudConn))
+            {
+                adapter.Fill(cloudRows);
+            }
+
+            if (cloudRows.Rows.Count == 0)
+            {
+                progress?.Report($"{table}: nothing in the cloud.");
+                return;
+            }
+
+            if (!cloudRows.Columns.Contains("Id"))
+            {
+                progress?.Report($"{table}: skipped (no Id column in the cloud table).");
+                return;
+            }
+
+            var localIds = await GetLocalIdsAsync(localConn, localTx, table, cancellationToken);
+            var localColumns = await GetLocalColumnsAsync(localConn, localTx, table, cancellationToken);
+
+            var sharedColumns = cloudRows.Columns
+                .Cast<DataColumn>()
+                .Select(c => c.ColumnName)
+                .Where(c => localColumns.Contains(c))
+                .ToList();
+
+            var inserted = 0;
+            var updated = 0;
+
+            foreach (DataRow row in cloudRows.Rows)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var id = Convert.ToInt64(row["Id"]);
+
+                var values = new Dictionary<string, object?>();
+                foreach (var col in sharedColumns)
+                    values[col] = row[col] == DBNull.Value ? null : row[col];
+
+                if (localIds.Contains(id))
+                {
+                    await UpdateRowByIdAsync(localConn, localTx, table, id, values, cancellationToken);
+                    updated++;
+                }
+                else
+                {
+                    await InsertRowAsync(localConn, localTx, table, values, cancellationToken);
+                    inserted++;
+                }
+            }
+
+            progress?.Report($"{table}: {inserted} new row(s) inserted, {updated} existing row(s) refreshed from the cloud.");
+        }
+
+        /// <summary>
+        /// Overwrites every column (except Id) of the local row with the given
+        /// Id using the supplied values.
+        /// </summary>
+        private static async Task UpdateRowByIdAsync(
+            MySqlConnection conn, MySqlTransaction tx, string table, long id,
+            Dictionary<string, object?> values, CancellationToken cancellationToken)
+        {
+            var columns = values.Keys
+                .Where(c => !string.Equals(c, "Id", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (columns.Count == 0)
+                return;
+
+            var sb = new StringBuilder();
+            sb.Append("UPDATE `").Append(table).Append("` SET ");
+            sb.Append(string.Join(", ", columns.Select(c => $"`{c}` = @{c}")));
+            sb.Append(" WHERE `Id` = @__id;");
+
+            using var cmd = new MySqlCommand(sb.ToString(), conn, tx);
+            foreach (var col in columns)
+                cmd.Parameters.AddWithValue($"@{col}", values[col] ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@__id", id);
+
             await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
