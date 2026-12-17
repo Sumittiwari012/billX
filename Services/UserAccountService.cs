@@ -1,116 +1,111 @@
-﻿using MySql.Data.MySqlClient;
-using MyWPFCRUDApp.Models;
+﻿using MyWPFCRUDApp.Models;
 using System;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace MyWPFCRUDApp.Services
 {
+    /// <summary>
+    /// User account data access through api/UserAccount/...
+    /// Same method names and signatures as the old SQL version.
+    /// Update / Delete return false if the record is not found; other failures throw
+    /// InvalidOperationException with the reason.
+    /// </summary>
     public class UserAccountService
     {
-        private string Con => DatabaseHelper.ConnectionString;
+        private static readonly HttpClient Http = new()
+        {
+            BaseAddress = new Uri("https://gripstyleapi.runasp.net/"),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions JsonOpts = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
 
         public bool InsertUser(MUser u)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MUser (
-                UserName, UserTypeId, StoreId, MobileNumber,
-                CreatedBy, CreatedDate, ModifiedBy, ModifiedDate)
-            VALUES (
-                @UserName, @UserTypeId, @StoreId, @MobileNumber,
-                @CreatedBy, @CreatedDate, @ModifiedBy, @ModifiedDate)";
-            using var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@UserName", u.UserName);
-            cmd.Parameters.AddWithValue("@UserTypeId", u.UserTypeId);
-            cmd.Parameters.AddWithValue("@StoreId", (object)u.StoreId ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@MobileNumber", u.MobileNumber);
-            cmd.Parameters.AddWithValue("@CreatedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@CreatedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@ModifiedDate", DateTime.Now);
-            return cmd.ExecuteNonQuery() > 0;
+            var r = Send(HttpMethod.Post, "api/UserAccount/Create", ToRequest(u));
+            EnsureOk(r.Status, r.Body);
+            return true;
         }
 
-        public List<MUser> GetUsers()
-        {
-            var list = new List<MUser>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"SELECT
-                u.Id, u.UserName, u.UserTypeId, u.StoreId, u.MobileNumber,
-                t.UserTypeName, s.StoreName
-            FROM MUser u
-            INNER JOIN MUserType t ON u.UserTypeId = t.Id
-            LEFT JOIN MStore s ON u.StoreId = s.Id
-            ORDER BY u.UserName, s.StoreName";
-            using var cmd = new MySqlCommand(sql, conn);
-            using var reader = cmd.ExecuteReader();
-            int storeIdOrd = reader.GetOrdinal("StoreId");
-            int storeNameOrd = reader.GetOrdinal("StoreName");
-            while (reader.Read())
-            {
-                list.Add(new MUser
-                {
-                    Id = reader.GetInt64("Id"),
-                    UserName = reader.GetString("UserName"),
-                    UserTypeId = reader.GetInt64("UserTypeId"),
-                    StoreId = reader.IsDBNull(storeIdOrd) ? (long?)null : reader.GetInt64(storeIdOrd),
-                    StoreName = reader.IsDBNull(storeNameOrd) ? "" : reader.GetString(storeNameOrd),
-                    MobileNumber = reader.GetInt64("MobileNumber"),
-                    UserTypeName = reader.GetString("UserTypeName"),
-                });
-            }
-            return list;
-        }
+        public List<MUser> GetUsers() => GetList<MUser>("api/UserAccount/GetAll");
 
-        public List<Store> GetStores()
-        {
-            var list = new List<Store>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            using var cmd = new MySqlCommand(
-                "SELECT Id, StoreName FROM MStore WHERE IsActive = 1 ORDER BY StoreName", conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new Store
-                {
-                    Id = reader.GetInt64("Id"),
-                    StoreName = reader.GetString("StoreName")
-                });
-            }
-            return list;
-        }
+        public List<Store> GetStores() => GetList<Store>("api/UserAccount/GetStores");
 
         public bool UpdateUser(MUser u)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"UPDATE MUser SET
-                UserName = @UserName,
-                UserTypeId = @UserTypeId,
-                StoreId = @StoreId,
-                MobileNumber = @MobileNumber,
-                ModifiedBy = @ModifiedBy,
-                ModifiedDate = CURRENT_TIMESTAMP
-            WHERE Id = @Id";
-            using var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", u.Id);
-            cmd.Parameters.AddWithValue("@UserName", u.UserName);
-            cmd.Parameters.AddWithValue("@UserTypeId", u.UserTypeId);
-            cmd.Parameters.AddWithValue("@StoreId", (object)u.StoreId ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@MobileNumber", u.MobileNumber);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            return cmd.ExecuteNonQuery() > 0;
+            var r = Send(HttpMethod.Put, $"api/UserAccount/Update/{u.Id}", ToRequest(u));
+            if (r.Status == HttpStatusCode.NotFound) return false;
+            EnsureOk(r.Status, r.Body);
+            return true;
         }
 
         public bool DeleteUser(long Id)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            using var cmd = new MySqlCommand("DELETE FROM MUser WHERE Id = @Id", conn);
-            cmd.Parameters.AddWithValue("@Id", Id);
-            return cmd.ExecuteNonQuery() > 0;
+            var r = Send(HttpMethod.Delete, $"api/UserAccount/Delete/{Id}");
+            if (r.Status == HttpStatusCode.NotFound) return false;
+            EnsureOk(r.Status, r.Body);
+            return true;
+        }
+
+        private static object ToRequest(MUser u) => new
+        {
+            userName = u.UserName,
+            userTypeId = u.UserTypeId,
+            storeId = u.StoreId,
+            mobileNumber = u.MobileNumber
+        };
+
+        private static List<T> GetList<T>(string url)
+        {
+            var r = Send(HttpMethod.Get, url);
+            EnsureOk(r.Status, r.Body);
+            return JsonSerializer.Deserialize<List<T>>(r.Body, JsonOpts) ?? new List<T>();
+        }
+
+        // Synchronous wrapper; Task.Run avoids deadlocking the UI thread.
+        private static (HttpStatusCode Status, string Body) Send(HttpMethod method, string url, object? body = null)
+        {
+            try
+            {
+                return Task.Run(async () =>
+                {
+                    using var req = new HttpRequestMessage(method, url);
+                    if (body != null)
+                        req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+                    using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+                    var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    return (resp.StatusCode, text);
+                }).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException($"Could not reach the server: {ex.Message}", ex);
+            }
+        }
+
+        private static void EnsureOk(HttpStatusCode status, string body)
+        {
+            if ((int)status is >= 200 and < 300) return;
+
+            var message = $"Request failed ({(int)status} {status}).";
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("message", out var m))
+                    message = m.GetString() ?? message;
+            }
+            catch { /* not a JSON object */ }
+
+            throw new InvalidOperationException(message);
         }
     }
 }

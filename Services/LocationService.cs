@@ -1,5 +1,6 @@
 using MyWPFCRUDApp.Models;
 using System.Collections.Generic;
+using System.Net.Http;
 
 namespace MyWPFCRUDApp.Services
 {
@@ -8,9 +9,12 @@ namespace MyWPFCRUDApp.Services
     {
         public static List<LocationOption> GetOptions(string type, bool activeOnly)
         {
-            var m = StockService.Map(type);
-            return Db.Query($"SELECT Id, {m.LocName} AS Name FROM {m.LocTable} {(activeOnly ? "WHERE IsActive = 1" : "")} ORDER BY {m.LocName}",
-                r => new LocationOption { Id = Rd.Lng(r, "Id"), Name = Rd.Str(r, "Name"), Type = type });
+            var list = StockService.Send<List<LocationOption>>(HttpMethod.Get,
+                "api/StockOps/locations" + StockService.Qs(("type", type), ("activeOnly", activeOnly ? "true" : "false")))
+                ?? new List<LocationOption>();
+
+            foreach (var o in list) o.Type = type;   // the API returns only Id and Name
+            return list;
         }
     }
 }

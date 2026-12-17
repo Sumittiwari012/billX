@@ -11,7 +11,7 @@ namespace MyWPFCRUDApp.Services
     public class UnitService
     {
         // Change to your API address (same value as in TaxService)
-        private const string BaseUrl = "https://gripstyleapi.runasp.net";
+        private const string BaseUrl = "https://gripstyleapi.runasp.net/";
 
         // One shared HttpClient for the whole app (don't create one per call)
         private static readonly HttpClient _http = new HttpClient(new SocketsHttpHandler

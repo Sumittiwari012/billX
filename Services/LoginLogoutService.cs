@@ -1,156 +1,84 @@
-using MySql.Data.MySqlClient;
 using MyWPFCRUDApp.Models;
 using System;
 using System.Collections.Generic;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace MyWPFCRUDApp.Services
 {
+    // CRUD for MLoginLogout, now via the REST API.
     public class LoginLogoutService
     {
-        private string Con => DatabaseHelper.ConnectionString;
-
-        public bool InsertLoginLogout(MLoginLogout l)
+        // One shared HttpClient for the whole app (don't create one per call).
+        // Ideally move this into a shared ApiClient class used by all services.
+        private static readonly HttpClient Http = new()
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MLoginLogout (
-        CounterId,
-        UserId,
-        loginTime,
-        logoutTime,
-        CreatedBy,
-        CreatedDate,
-        ModifiedBy,
-        ModifiedDate
-    ) 
-    VALUES (
-        @CounterId,
-        @UserId,
-        @LoginTime,
-        @LogoutTime,
-        @CreatedBy,
-        @CreatedDate,
-        @ModifiedBy,
-        @ModifiedDate
-    )";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@CounterId", l.CounterId);
-            cmd.Parameters.AddWithValue("@UserId", l.UserId);
-            cmd.Parameters.AddWithValue("@LoginTime", l.LoginTime == default ? DateTime.Now : l.LoginTime);
-            cmd.Parameters.AddWithValue("@LogoutTime", (object)l.LogoutTime ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@CreatedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@CreatedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@ModifiedDate", DateTime.Now);
-            return cmd.ExecuteNonQuery() > 0;
-        }
+            BaseAddress = new Uri("https://gripstyleapi.runasp.net/"), // keep the trailing slash
+            Timeout = TimeSpan.FromSeconds(30)
+        };
 
-        public List<MLoginLogout> GetLoginLogouts()
+        private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+
+        private const string Route = "api/loginlogout";
+
+        // Send times without a UTC offset, so the server stores exactly the
+        // clock time the user sees (otherwise a server running in UTC would shift it).
+        private static DateTime? AsUnspecified(DateTime? value) =>
+            value.HasValue ? DateTime.SpecifyKind(value.Value, DateTimeKind.Unspecified) : null;
+
+        public async Task<bool> InsertLoginLogoutAsync(MLoginLogout l)
         {
-            var list = new List<MLoginLogout>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"SELECT 
-                l.Id,
+            var body = new
+            {
                 l.CounterId,
                 l.UserId,
-                l.loginTime,
-                l.logoutTime,
-                l.Settlement,
-                c.CounterName,
-                u.UserName
-            FROM MLoginLogout l
-            INNER JOIN MCounterNew c ON l.CounterId = c.Id
-            INNER JOIN MUser u ON l.UserId = u.Id
-            ORDER BY l.Id DESC";
-            var cmd = new MySqlCommand(sql, conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+                // default => null, so the server fills in the current time
+                LoginTime = l.LoginTime == default ? null : AsUnspecified(l.LoginTime),
+                LogoutTime = AsUnspecified(l.LogoutTime)
+            };
+            var response = await Http.PostAsJsonAsync(Route, body, JsonOpts);
+            return response.IsSuccessStatusCode;
+        }
+
+        public async Task<List<MLoginLogout>> GetLoginLogoutsAsync()
+        {
+            var list = await Http.GetFromJsonAsync<List<MLoginLogout>>(Route, JsonOpts);
+            return list ?? new List<MLoginLogout>();
+        }
+
+        public async Task<bool> UpdateLoginLogoutAsync(MLoginLogout l)
+        {
+            var body = new
             {
-                list.Add(new MLoginLogout
-                {
-                    Id = reader.GetInt64("Id"),
-                    CounterId = reader.GetInt64("CounterId"),
-                    UserId = reader.GetInt64("UserId"),
-                    LoginTime = reader.GetDateTime("loginTime"),
-                    LogoutTime = reader.IsDBNull(reader.GetOrdinal("logoutTime")) ? (DateTime?)null : reader.GetDateTime("logoutTime"),
-                    Settlement = reader.GetBoolean("Settlement"),
-                    CounterName = reader.GetString("CounterName"),
-                    UserName = reader.GetString("UserName"),
-                });
-            }
-            return list;
+                l.CounterId,
+                l.UserId,
+                LoginTime = AsUnspecified(l.LoginTime),
+                LogoutTime = AsUnspecified(l.LogoutTime)
+            };
+            var response = await Http.PutAsJsonAsync($"{Route}/{l.Id}", body, JsonOpts);
+            return response.IsSuccessStatusCode;
         }
 
-        public bool UpdateLoginLogout(MLoginLogout l)
+        public async Task<bool> DeleteLoginLogoutAsync(long id)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"UPDATE MLoginLogout SET 
-        CounterId = @CounterId,
-        UserId = @UserId,
-        loginTime = @LoginTime,
-        logoutTime = @LogoutTime,
-        ModifiedBy = @ModifiedBy,
-        ModifiedDate = CURRENT_TIMESTAMP
-    WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", l.Id);
-            cmd.Parameters.AddWithValue("@CounterId", l.CounterId);
-            cmd.Parameters.AddWithValue("@UserId", l.UserId);
-            cmd.Parameters.AddWithValue("@LoginTime", l.LoginTime);
-            cmd.Parameters.AddWithValue("@LogoutTime", (object)l.LogoutTime ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            return cmd.ExecuteNonQuery() > 0;
+            var response = await Http.DeleteAsync($"{Route}/{id}");
+            return response.IsSuccessStatusCode;
         }
 
-        public bool DeleteLoginLogout(long Id)
+        // Support lookups for the Counter and User dropdowns.
+        // Counters use api/counter; users use the existing UserAccountController.
+        public async Task<List<MCounterNew>> GetCountersAsync()
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"DELETE FROM MLoginLogout WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", Id);
-            return cmd.ExecuteNonQuery() > 0;
+            var list = await Http.GetFromJsonAsync<List<MCounterNew>>("api/counter", JsonOpts);
+            return list ?? new List<MCounterNew>();
         }
 
-        // Support lookup for the CounterId dropdown.
-        // MCounterNew no longer has a UserId column (that moved to
-        // MCounterUser, since a counter can now have multiple users).
-        public List<MCounterNew> GetCounters()
+        public async Task<List<MUser>> GetUsersAsync()
         {
-            var list = new List<MCounterNew>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var cmd = new MySqlCommand("SELECT Id, CounterName FROM MCounterNew", conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new MCounterNew
-                {
-                    Id = reader.GetInt64("Id"),
-                    CounterName = reader.GetString("CounterName"),
-                });
-            }
-            return list;
-        }
-
-        public List<MUser> GetUsers()
-        {
-            var list = new List<MUser>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var cmd = new MySqlCommand("SELECT Id, UserName FROM MUser", conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new MUser
-                {
-                    Id = reader.GetInt64("Id"),
-                    UserName = reader.GetString("UserName"),
-                });
-            }
-            return list;
+            var list = await Http.GetFromJsonAsync<List<MUser>>("api/useraccount/GetAll", JsonOpts);
+            return list ?? new List<MUser>();
         }
     }
 }

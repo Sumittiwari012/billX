@@ -1,88 +1,50 @@
-﻿using MySql.Data.MySqlClient;
-using MyWPFCRUDApp.Models;
+﻿using MyWPFCRUDApp.Models;
 using System;
 using System.Collections.Generic;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace MyWPFCRUDApp.Services
 {
-    // CRUD for the counter itself (MCounterNew). User/password assignment
-    // now lives on MCounterUser — see CounterUserService.
+    // CRUD for the counter itself (MCounterNew), now via the REST API.
+    // User/password assignment lives on MCounterUser — see CounterUserService.
     public class CounterService
     {
-        private string Con => DatabaseHelper.ConnectionString;
-
-        public bool InsertCounter(MCounterNew c)
+        // One shared HttpClient for the whole app (don't create one per call).
+        private static readonly HttpClient Http = new()
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MCounterNew (
-                CounterName,
-                CreatedBy,
-                CreatedDate,
-                ModifiedBy,
-                ModifiedDate
-            )
-            VALUES (
-                @CounterName,
-                @CreatedBy,
-                @CreatedDate,
-                @ModifiedBy,
-                @ModifiedDate
-            )";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@CounterName", c.CounterName);
-            cmd.Parameters.AddWithValue("@CreatedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@CreatedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@ModifiedDate", DateTime.Now);
-            return cmd.ExecuteNonQuery() > 0;
+            BaseAddress = new Uri("https://gripstyleapi.runasp.net/"), // keep the trailing slash
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+
+        private const string Route = "api/counter";
+
+        public async Task<bool> InsertCounterAsync(MCounterNew c)
+        {
+            var response = await Http.PostAsJsonAsync(Route, new { c.CounterName }, JsonOpts);
+            return response.IsSuccessStatusCode;
         }
 
-        public List<MCounterNew> GetCounters()
+        public async Task<List<MCounterNew>> GetCountersAsync()
         {
-            var list = new List<MCounterNew>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"SELECT Id, CounterName FROM MCounterNew ORDER BY CounterName";
-            var cmd = new MySqlCommand(sql, conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new MCounterNew
-                {
-                    Id = reader.GetInt64("Id"),
-                    CounterName = reader.GetString("CounterName"),
-                });
-            }
-            return list;
+            var list = await Http.GetFromJsonAsync<List<MCounterNew>>(Route, JsonOpts);
+            return list ?? new List<MCounterNew>();
         }
 
-        public bool UpdateCounter(MCounterNew c)
+        public async Task<bool> UpdateCounterAsync(MCounterNew c)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"UPDATE MCounterNew SET
-                CounterName = @CounterName,
-                ModifiedBy = @ModifiedBy,
-                ModifiedDate = CURRENT_TIMESTAMP
-            WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", c.Id);
-            cmd.Parameters.AddWithValue("@CounterName", c.CounterName);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            return cmd.ExecuteNonQuery() > 0;
+            var response = await Http.PutAsJsonAsync($"{Route}/{c.Id}", new { c.CounterName }, JsonOpts);
+            return response.IsSuccessStatusCode;
         }
 
-        // MCounterUser rows for this counter are removed automatically
-        // (FK_MCounterUser_MCounterNew has ON DELETE CASCADE).
-        public bool DeleteCounter(long id)
+        public async Task<bool> DeleteCounterAsync(long id)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"DELETE FROM MCounterNew WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", id);
-            return cmd.ExecuteNonQuery() > 0;
+            var response = await Http.DeleteAsync($"{Route}/{id}");
+            return response.IsSuccessStatusCode;
         }
     }
 }

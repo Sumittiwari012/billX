@@ -2,7 +2,10 @@ using MyWPFCRUDApp.Helpers;
 using MyWPFCRUDApp.Models;
 using MyWPFCRUDApp.Services;
 using MySql.Data.MySqlClient;
+using System;
 using System.Collections.ObjectModel;
+using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 
@@ -54,19 +57,25 @@ namespace MyWPFCRUDApp.ViewModels
             SaveCommand = new RelayCommand(_ => Save());
             NewCommand = new RelayCommand(_ => ClearForm());
             DeleteCommand = new RelayCommand(_ => Delete());
-            LoadGodowns();
+
+            // Godowns now come from the API, so they load asynchronously.
+            // Stores still load synchronously (StoreService is unchanged).
+            _ = LoadGodownsAsync();
             Load();
         }
 
-        private void LoadGodowns()
+        private async Task LoadGodownsAsync()
         {
             try
             {
+                var list = await GodownService.GetAllAsync(activeOnly: true);
+
                 GodownOptions.Clear();
-                foreach (var g in GodownService.GetAll().Where(g => g.IsActive))
+                foreach (var g in list.Where(g => g.IsActive))
                     GodownOptions.Add(g);
             }
-            catch (Exception ex) { Error("Failed to load godowns", ex); }
+            catch (ApiException ex) { Error("Failed to load godowns", ex.Message); }
+            catch (Exception ex) { Error("Failed to load godowns", ConnectionMessage(ex)); }
         }
 
         private void Load()
@@ -76,7 +85,7 @@ namespace MyWPFCRUDApp.ViewModels
                 Stores.Clear();
                 foreach (var s in StoreService.GetAll()) Stores.Add(s);
             }
-            catch (Exception ex) { Error("Failed to load stores", ex); }
+            catch (Exception ex) { Error("Failed to load stores", ex.Message); }
         }
 
         private void ClearForm()
@@ -120,7 +129,7 @@ namespace MyWPFCRUDApp.ViewModels
                 MessageBox.Show("A store with this name already exists.", "Duplicate",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
             }
-            catch (Exception ex) { Error("Failed to save store", ex); }
+            catch (Exception ex) { Error("Failed to save store", ex.Message); }
         }
 
         private void Delete()
@@ -142,11 +151,19 @@ namespace MyWPFCRUDApp.ViewModels
                 Load();
                 ClearForm();
             }
-            catch (Exception ex) { Error("Failed to delete store", ex); }
+            catch (Exception ex) { Error("Failed to delete store", ex.Message); }
         }
 
-        private static void Error(string msg, Exception ex) =>
-            MessageBox.Show($"{msg}:\n\n{ex.Message}", "Error",
+        // Friendlier text for network problems / timeouts (godown API calls)
+        private static string ConnectionMessage(Exception ex) => ex switch
+        {
+            TaskCanceledException => "The server took too long to respond. Please try again.",
+            System.Net.Http.HttpRequestException => "Could not reach the server. Check your internet connection.",
+            _ => ex.Message
+        };
+
+        private static void Error(string msg, string detail) =>
+            MessageBox.Show($"{msg}:\n\n{detail}", "Error",
                 MessageBoxButton.OK, MessageBoxImage.Error);
     }
 }

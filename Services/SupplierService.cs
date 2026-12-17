@@ -1,223 +1,318 @@
-﻿using MySql.Data.MySqlClient;
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
 using WPFCRUDApp.Models;
 
 namespace MyWPFCRUDApp.Services
 {
+    /// <summary>
+    /// Supplier data access. Everything goes through the backend Supplier API
+    /// (api/Supplier/...), no direct database access.
+    /// The public methods keep the same names and signatures as before.
+    /// </summary>
     public class SupplierService
     {
-        private string Con => DatabaseHelper.ConnectionString;
+        // ── API settings ────────────────────────────────────────────────────────
+        // Same base address ProductService uses.
+        private const string ApiBaseUrl = "https://gripstyleapi.runasp.net/";
+
+        private static readonly HttpClient Http = new()
+        {
+            BaseAddress = new Uri(ApiBaseUrl),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions JsonOpts = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        // Written to createdBy / modifiedBy by the API. Set it to the logged-in user if you have one.
+        public string UserName { get; set; } = "ADMIN";
+
+        // Message from the most recent call that failed (InsertSupplier / UpdateSupplier /
+        // DeleteSupplier ...), so callers can show the real reason (for example
+        // "A supplier with mobile number X already exists." or
+        // "Cannot delete this supplier. It has 3 purchase invoices...") instead of a generic one.
+        public string? LastError { get; private set; }
+
+        // ═════════════════════════ API MODELS (private) ═════════════════════════
+
+        // Shape returned by api/Supplier/GetAll (inside "suppliers") and api/Supplier/Get/{id}.
+        private class SupplierApiDto
+        {
+            public long Id { get; set; }
+            public string SupplierName { get; set; } = "";
+            public string? ContactPerson { get; set; }
+            public string MobileNumber { get; set; } = "";
+            public string? Email { get; set; }
+            public string? GSTIN { get; set; }
+            public string? Address { get; set; }
+            public string? City { get; set; }
+            public string? State { get; set; }
+            public decimal OpeningBalance { get; set; }
+            public decimal CurrentBalance { get; set; }
+            public string? AccountNumber { get; set; }
+            public string? BankName { get; set; }
+            public string? IFSCCode { get; set; }
+            public bool IsActive { get; set; }
+        }
+
+        private class SupplierListResponse
+        {
+            public List<SupplierApiDto> Suppliers { get; set; } = new();
+        }
+
+        // Body for api/Supplier/Create and api/Supplier/Update/{id}
+        private class SupplierApiRequest
+        {
+            public string? SupplierName { get; set; }
+            public string? ContactPerson { get; set; }
+            public string? MobileNumber { get; set; }
+            public string? Email { get; set; }
+            public string? GSTIN { get; set; }
+            public string? Address { get; set; }
+            public string? City { get; set; }
+            public string? State { get; set; }
+            public decimal OpeningBalance { get; set; }
+            public string? AccountNumber { get; set; }
+            public string? BankName { get; set; }
+            public string? IFSCCode { get; set; }
+            public bool? IsActive { get; set; }
+            public string? UserName { get; set; }
+        }
+
+        // ═════════════════════════ HTTP HELPERS ═════════════════════════
+
+        private sealed record ApiResult(bool Ok, HttpStatusCode Status, string Body, string? Error);
+
+        // Synchronous wrapper (the rest of the app calls these methods synchronously).
+        // Task.Run keeps it safe on the UI thread.
+        private ApiResult Call(HttpMethod method, string url, object? body = null)
+        {
+            try
+            {
+                return Task.Run(async () =>
+                {
+                    using var req = new HttpRequestMessage(method, url);
+                    if (body != null)
+                        req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+                    using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+                    var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                    return resp.IsSuccessStatusCode
+                        ? new ApiResult(true, resp.StatusCode, text, null)
+                        : new ApiResult(false, resp.StatusCode, text, ExtractMessage(text, resp.StatusCode));
+                }).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                return new ApiResult(false, 0, "", $"Could not reach the server: {ex.Message}");
+            }
+        }
+
+        // Pulls the "message" the API returns, or the first validation error, or a generic text.
+        private static string ExtractMessage(string body, HttpStatusCode status)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    if (root.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String)
+                        return m.GetString()!;
+
+                    if (root.TryGetProperty("errors", out var errs) && errs.ValueKind == JsonValueKind.Object)
+                        foreach (var prop in errs.EnumerateObject())
+                            if (prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() > 0)
+                                return prop.Value[0].GetString() ?? $"Invalid value for {prop.Name}.";
+
+                    if (root.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String)
+                        return t.GetString()!;
+                }
+                else if (root.ValueKind == JsonValueKind.String)
+                {
+                    return root.GetString()!;
+                }
+            }
+            catch { /* not JSON, fall through */ }
+
+            // Plain-text error body (older endpoints return BadRequest("...") as text).
+            if (!string.IsNullOrWhiteSpace(body) && body.Length <= 300 && !body.TrimStart().StartsWith("<"))
+                return body.Trim();
+
+            return $"Request failed ({(int)status} {status}).";
+        }
+
+        private static T? Deserialize<T>(string json)
+        {
+            try { return JsonSerializer.Deserialize<T>(json, JsonOpts); }
+            catch { return default; }
+        }
+
+        private static bool TryGetDecimal(string json, string property, out decimal value)
+        {
+            value = 0;
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty(property, out var p) &&
+                    p.ValueKind == JsonValueKind.Number)
+                    return p.TryGetDecimal(out value);
+            }
+            catch { }
+            return false;
+        }
+
+        // For write calls: clears / sets LastError and returns success.
+        private bool Write(HttpMethod method, string url, object? body = null)
+        {
+            LastError = null;
+            var r = Call(method, url, body);
+            if (!r.Ok) LastError = r.Error;
+            return r.Ok;
+        }
+
+        // For read calls that must not silently fail: throws on anything except success.
+        private ApiResult ReadOrThrow(string url)
+        {
+            LastError = null;
+            var r = Call(HttpMethod.Get, url);
+            if (r.Ok) return r;
+
+            LastError = r.Error;
+            throw new InvalidOperationException(r.Error);
+        }
+
+        // ═════════════════════════ MAPPING ═════════════════════════
+
+        private static MSupplier ToModel(SupplierApiDto d) => new()
+        {
+            Id = d.Id,
+            SupplierName = d.SupplierName,
+            ContactPerson = d.ContactPerson,
+            MobileNumber = d.MobileNumber,
+            Email = d.Email,
+            GSTIN = d.GSTIN,
+            Address = d.Address,
+            City = d.City,
+            State = d.State,
+            OpeningBalance = d.OpeningBalance,
+            CurrentBalance = d.CurrentBalance,
+            AccountNumber = d.AccountNumber,
+            BankName = d.BankName,
+            IFSCCode = d.IFSCCode,
+            IsActive = d.IsActive
+        };
+
+        private SupplierApiRequest ToRequest(MSupplier s) => new()
+        {
+            SupplierName = s.SupplierName,
+            ContactPerson = s.ContactPerson,
+            MobileNumber = s.MobileNumber,
+            Email = s.Email,
+            GSTIN = s.GSTIN,
+            Address = s.Address,
+            City = s.City,
+            State = s.State,
+            OpeningBalance = s.OpeningBalance,
+            AccountNumber = s.AccountNumber,
+            BankName = s.BankName,
+            IFSCCode = s.IFSCCode,
+            IsActive = s.IsActive,
+            UserName = UserName
+        };
+
+        // ═════════════════════════ CRUD ═════════════════════════
 
         // ─── INSERT ────────────────────────────────────────────────────────────
+        // POST api/Supplier/Create. A new supplier's CurrentBalance starts at its OpeningBalance.
+        // On failure LastError holds the reason (duplicate mobile / GSTIN, missing name ...).
         public bool InsertSupplier(MSupplier s)
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MSupplier (
-                SupplierName, ContactPerson, MobileNumber, Email, GSTIN, 
-                Address, City, State, OpeningBalance, CurrentBalance, 
-                AccountNumber, BankName, IFSCCode, IsActive,
-                CreatedBy, CreatedDate, ModifiedBy, ModifiedDate
-            ) VALUES (
-                @SupplierName, @ContactPerson, @MobileNumber, @Email, @GSTIN, 
-                @Address, @City, @State, @OpeningBalance, @CurrentBalance, 
-                @AccountNumber, @BankName, @IFSCCode, @IsActive,
-                @CreatedBy, @CreatedDate, @ModifiedBy, @ModifiedDate
-            )";
+            => Write(HttpMethod.Post, "api/Supplier/Create", ToRequest(s));
 
-            using var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@SupplierName", s.SupplierName);
-            cmd.Parameters.AddWithValue("@ContactPerson", s.ContactPerson ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@MobileNumber", s.MobileNumber);
-            cmd.Parameters.AddWithValue("@Email", s.Email ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@GSTIN", s.GSTIN ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@Address", s.Address ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@City", s.City ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@State", s.State ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@OpeningBalance", s.OpeningBalance);
-            cmd.Parameters.AddWithValue("@CurrentBalance", s.CurrentBalance);
-            cmd.Parameters.AddWithValue("@AccountNumber", s.AccountNumber ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@BankName", s.BankName ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@IFSCCode", s.IFSCCode ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@IsActive", s.IsActive ? 1 : 0);
-            cmd.Parameters.AddWithValue("@CreatedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@CreatedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@ModifiedDate", DateTime.Now);
-
-            return cmd.ExecuteNonQuery() > 0;
-        }
-        public decimal RecalculateAndUpdateSupplierBalance(long supplierId)
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-
-            // Total purchase amount for this supplier
-            var totalPurchaseSql = @"SELECT COALESCE(SUM(TotalAmount), 0) 
-                             FROM MPurchaseMaster 
-                             WHERE SupplierId = @SupplierId";
-
-            decimal totalPurchase;
-            using (var cmd = new MySqlCommand(totalPurchaseSql, conn))
-            {
-                cmd.Parameters.AddWithValue("@SupplierId", supplierId);
-                totalPurchase = Convert.ToDecimal(cmd.ExecuteScalar());
-            }
-
-            // Total paid against this supplier across all invoices
-            var totalPaidSql = @"SELECT COALESCE(SUM(AmountPaid), 0) 
-                         FROM MPayment 
-                         WHERE SupplierId = @SupplierId";
-
-            decimal totalPaid;
-            using (var cmd = new MySqlCommand(totalPaidSql, conn))
-            {
-                cmd.Parameters.AddWithValue("@SupplierId", supplierId);
-                totalPaid = Convert.ToDecimal(cmd.ExecuteScalar());
-            }
-
-            // Balance = Total Purchase - Total Paid (what we still owe)
-            decimal balance = totalPurchase - totalPaid;
-
-            // Update CurrentBalance in MSupplier
-            var updateSql = @"UPDATE MSupplier SET 
-                        CurrentBalance = @Balance,
-                        ModifiedBy     = 'System',
-                        ModifiedDate   = @Now
-                      WHERE Id = @SupplierId";
-
-            using (var cmd = new MySqlCommand(updateSql, conn))
-            {
-                cmd.Parameters.AddWithValue("@Balance", balance);
-                cmd.Parameters.AddWithValue("@Now", DateTime.Now);
-                cmd.Parameters.AddWithValue("@SupplierId", supplierId);
-                cmd.ExecuteNonQuery();
-            }
-
-            return balance;
-        }
         // ─── GET ALL ───────────────────────────────────────────────────────────
+        // GET api/Supplier/GetAll. Throws InvalidOperationException (message = reason)
+        // if the server can't be reached or returns an error.
         public List<MSupplier> GetAllSuppliers()
         {
-            var list = new List<MSupplier>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var cmd = new MySqlCommand("SELECT * FROM MSupplier ORDER BY SupplierName", conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            var r = ReadOrThrow("api/Supplier/GetAll");
+
+            var resp = Deserialize<SupplierListResponse>(r.Body);
+            if (resp == null)
             {
-                list.Add(new MSupplier
-                {
-                    Id = Convert.ToInt64(reader["Id"]),
-                    SupplierName = reader.GetString("SupplierName"),
-                    ContactPerson = reader["ContactPerson"]?.ToString(),
-                    MobileNumber = reader.GetString("MobileNumber"),
-                    Email = reader["Email"]?.ToString(),
-                    GSTIN = reader["GSTIN"]?.ToString(),
-                    Address = reader["Address"]?.ToString(),
-                    City = reader["City"]?.ToString(),
-                    State = reader["State"]?.ToString(),
-                    OpeningBalance = reader.GetDecimal("OpeningBalance"),
-                    CurrentBalance = reader.GetDecimal("CurrentBalance"),
-                    AccountNumber = reader["AccountNumber"]?.ToString(),
-                    BankName = reader["BankName"]?.ToString(),
-                    IFSCCode = reader["IFSCCode"]?.ToString(),
-                    IsActive = Convert.ToBoolean(reader["IsActive"])
-                });
+                LastError = "Unexpected response from the server.";
+                throw new InvalidOperationException(LastError);
             }
-            return list;
+
+            return resp.Suppliers.Select(ToModel).ToList();
         }
 
         // ─── UPDATE ────────────────────────────────────────────────────────────
+        // PUT api/Supplier/Update/{id}. Send the FULL supplier: the API writes every field.
+        // NOTE: CurrentBalance is no longer taken from the client. The API keeps it consistent:
+        // if OpeningBalance changes, the difference is applied to CurrentBalance. Use
+        // AdjustSupplierBalance / RecalculateAndUpdateSupplierBalance to move it otherwise.
         public bool UpdateSupplier(MSupplier s)
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"UPDATE MSupplier SET 
-                SupplierName = @SupplierName, 
-                ContactPerson = @ContactPerson, 
-                MobileNumber = @MobileNumber, 
-                Email = @Email, 
-                GSTIN = @GSTIN, 
-                Address = @Address, 
-                City = @City, 
-                State = @State, 
-                OpeningBalance = @OpeningBalance, 
-                CurrentBalance = @CurrentBalance, 
-                AccountNumber = @AccountNumber, 
-                BankName = @BankName, 
-                IFSCCode = @IFSCCode, 
-                IsActive = @IsActive,
-                ModifiedBy = @ModifiedBy,
-                ModifiedDate = @ModifiedDate
-                WHERE Id = @Id";
-
-            using var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", s.Id);
-            cmd.Parameters.AddWithValue("@SupplierName", s.SupplierName);
-            cmd.Parameters.AddWithValue("@ContactPerson", s.ContactPerson ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@MobileNumber", s.MobileNumber);
-            cmd.Parameters.AddWithValue("@Email", s.Email ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@GSTIN", s.GSTIN ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@Address", s.Address ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@City", s.City ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@State", s.State ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@OpeningBalance", s.OpeningBalance);
-            cmd.Parameters.AddWithValue("@CurrentBalance", s.CurrentBalance);
-            cmd.Parameters.AddWithValue("@AccountNumber", s.AccountNumber ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@BankName", s.BankName ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@IFSCCode", s.IFSCCode ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@IsActive", s.IsActive ? 1 : 0);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@ModifiedDate", DateTime.Now);
-
-            return cmd.ExecuteNonQuery() > 0;
-        }
+            => Write(HttpMethod.Put, $"api/Supplier/Update/{s.Id}", ToRequest(s));
 
         // ─── DELETE ────────────────────────────────────────────────────────────
+        // DELETE api/Supplier/Delete/{id}. Returns false if the supplier has purchase invoices
+        // (LastError says so, and suggests marking it inactive instead).
         public bool DeleteSupplier(long id)
+            => Write(HttpMethod.Delete, $"api/Supplier/Delete/{id}");
+
+        // ═════════════════════════ BALANCE ═════════════════════════
+
+        // POST api/Supplier/RecalculateBalance/{id}
+        // Balance = total of all purchase invoices - total of all payments (opening balance is
+        // not included, same as before). Returns the new balance, or 0 on failure (see LastError).
+        public decimal RecalculateAndUpdateSupplierBalance(long supplierId)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = "DELETE FROM MSupplier WHERE Id = @Id";
-            using var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", id);
-            return cmd.ExecuteNonQuery() > 0;
+            LastError = null;
+            var r = Call(HttpMethod.Post, $"api/Supplier/RecalculateBalance/{supplierId}");
+            if (!r.Ok)
+            {
+                LastError = r.Error;
+                return 0m;
+            }
+
+            return TryGetDecimal(r.Body, "balance", out var balance) ? balance : 0m;
         }
+
         // ══════════════════════════════════════════════════════════════════
-        // Nudges a supplier's stored CurrentBalance by a signed delta, instead
-        // of recomputing it from scratch. Used by PurchaseViewModel.SavePurchase
-        // so that editing an invoice's total only moves the wallet by exactly
-        // what changed on THIS invoice — a positive delta (total went up) adds
-        // to the wallet, a negative delta (total went down) subtracts from it.
-        // Returns the resulting balance so the caller can update its UI-bound
-        // value without a second round-trip.
+        // POST api/Supplier/AdjustBalance/{id}
+        // Nudges a supplier's stored CurrentBalance by a signed delta, instead of recomputing it
+        // from scratch. Used by PurchaseViewModel.SavePurchase so that editing an invoice's total
+        // only moves the wallet by exactly what changed on THIS invoice: a positive delta (total
+        // went up) adds to the wallet, a negative delta (total went down) subtracts from it.
+        // Returns the resulting balance, or 0 on failure (check LastError).
         // ══════════════════════════════════════════════════════════════════
         public decimal AdjustSupplierBalance(long supplierId, decimal delta)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
+            LastError = null;
+            var r = Call(HttpMethod.Post, $"api/Supplier/AdjustBalance/{supplierId}", new
+            {
+                Delta = delta,
+                UserName = "System"
+            });
 
-            // Nudge CurrentBalance by the signed delta (positive = invoice total
-            // went up = supplier is owed more; negative = went down = owed less),
-            // then read the resulting value back in the same round-trip so the
-            // caller doesn't need a second query.
-            var sql = @"UPDATE MSupplier SET 
-                CurrentBalance = CurrentBalance + @Delta,
-                ModifiedBy     = 'System',
-                ModifiedDate   = @Now
-              WHERE Id = @SupplierId;
+            if (!r.Ok)
+            {
+                LastError = r.Error;
+                return 0m;
+            }
 
-            SELECT CurrentBalance FROM MSupplier WHERE Id = @SupplierId;";
-
-            using var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Delta", delta);
-            cmd.Parameters.AddWithValue("@Now", DateTime.Now);
-            cmd.Parameters.AddWithValue("@SupplierId", supplierId);
-
-            var result = cmd.ExecuteScalar();
-            return result != null && result != DBNull.Value ? Convert.ToDecimal(result) : 0m;
+            return TryGetDecimal(r.Body, "balance", out var balance) ? balance : 0m;
         }
     }
 }

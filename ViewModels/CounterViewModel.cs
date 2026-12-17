@@ -1,8 +1,10 @@
 ﻿using MyWPFCRUDApp.Helpers;
 using MyWPFCRUDApp.Models;
 using MyWPFCRUDApp.Services;
+using System;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Input;
 
 namespace MyWPFCRUDApp.ViewModels
@@ -10,6 +12,7 @@ namespace MyWPFCRUDApp.ViewModels
     // Master-detail: Counters (MCounterNew) on the master side, and the
     // users assigned to the selected counter (MCounterUser, each with
     // their own password) on the detail side.
+    // Counter and CounterUser data now come from the REST API (async).
     public class CounterViewModel : BaseViewModel
     {
         public ICommand CounterSaveCommand { get; }
@@ -47,7 +50,7 @@ namespace MyWPFCRUDApp.ViewModels
                             Id = value.Id,
                             CounterName = value.CounterName
                         };
-                        LoadCounterUsers(value.Id);
+                        _ = LoadCounterUsersAsync(value.Id);
                     }
                     else
                     {
@@ -102,7 +105,7 @@ namespace MyWPFCRUDApp.ViewModels
                         UserId = value.UserId,
                         Password = value.Password
                     };
-                    SelectedUser = Users.FirstOrDefault(u => u.Id == value.UserId);
+                    SelectedUser = Users?.FirstOrDefault(u => u.Id == value.UserId);
                 }
             }
         }
@@ -121,21 +124,46 @@ namespace MyWPFCRUDApp.ViewModels
             set => SetProperty(ref _selectedUser, value);
         }
 
-        public void LoadData()
+        private static void ShowError(Exception ex)
         {
-            var userData = _userAccountService.GetUsers();
-            Users = new ObservableCollection<MUser>(userData);
-
-            var counterData = _counterService.GetCounters();
-            Counters = new ObservableCollection<MCounterNew>(counterData);
-
-            CounterUsers = new ObservableCollection<MCounterUser>();
+            System.Windows.MessageBox.Show(
+                "Could not reach the server. Please check your connection and try again.\n\n" + ex.Message,
+                "Error");
         }
 
-        private void LoadCounterUsers(long counterId)
+        // Kept so any existing caller of LoadData() still compiles.
+        public void LoadData() => _ = LoadDataAsync();
+
+        public async Task LoadDataAsync()
         {
-            var data = _counterUserService.GetCounterUsers(counterId);
-            CounterUsers = new ObservableCollection<MCounterUser>(data);
+            try
+            {
+                // Still the old (non-API) service until UserAccountService is converted.
+                var userData = _userAccountService.GetUsers();
+                Users = new ObservableCollection<MUser>(userData);
+
+                var counterData = await _counterService.GetCountersAsync();
+                Counters = new ObservableCollection<MCounterNew>(counterData);
+
+                CounterUsers = new ObservableCollection<MCounterUser>();
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex);
+            }
+        }
+
+        private async Task LoadCounterUsersAsync(long counterId)
+        {
+            try
+            {
+                var data = await _counterUserService.GetCounterUsersAsync(counterId);
+                CounterUsers = new ObservableCollection<MCounterUser>(data);
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex);
+            }
         }
 
         // ---- Counter (master) CRUD ----
@@ -145,7 +173,7 @@ namespace MyWPFCRUDApp.ViewModels
             SelectedCounter = null;
         }
 
-        private void SaveCounter()
+        private async Task SaveCounterAsync()
         {
             if (string.IsNullOrWhiteSpace(CurrentCounter.CounterName))
             {
@@ -153,18 +181,29 @@ namespace MyWPFCRUDApp.ViewModels
                 return;
             }
 
-            bool success = CurrentCounter.Id <= 0
-                ? _counterService.InsertCounter(CurrentCounter)
-                : _counterService.UpdateCounter(CurrentCounter);
-
-            if (success)
+            try
             {
-                LoadData();
-                ResetCounter();
+                bool success = CurrentCounter.Id <= 0
+                    ? await _counterService.InsertCounterAsync(CurrentCounter)
+                    : await _counterService.UpdateCounterAsync(CurrentCounter);
+
+                if (success)
+                {
+                    await LoadDataAsync();
+                    ResetCounter();
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show("The counter could not be saved.");
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex);
             }
         }
 
-        private void DeleteCounter()
+        private async Task DeleteCounterAsync()
         {
             if (SelectedCounter == null) return;
 
@@ -172,13 +211,23 @@ namespace MyWPFCRUDApp.ViewModels
                 "Are you sure you want to delete this counter? All users assigned to it will lose access to it too.",
                 "Confirm Delete", System.Windows.MessageBoxButton.YesNo);
 
-            if (result == System.Windows.MessageBoxResult.Yes)
+            if (result != System.Windows.MessageBoxResult.Yes) return;
+
+            try
             {
-                if (_counterService.DeleteCounter(SelectedCounter.Id))
+                if (await _counterService.DeleteCounterAsync(SelectedCounter.Id))
                 {
-                    LoadData();
+                    await LoadDataAsync();
                     ResetCounter();
                 }
+                else
+                {
+                    System.Windows.MessageBox.Show("The counter could not be deleted.");
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex);
             }
         }
 
@@ -190,7 +239,7 @@ namespace MyWPFCRUDApp.ViewModels
             SelectedUser = null;
         }
 
-        private void SaveCounterUser()
+        private async Task SaveCounterUserAsync()
         {
             if (SelectedCounter == null)
             {
@@ -211,38 +260,59 @@ namespace MyWPFCRUDApp.ViewModels
             CurrentCounterUser.CounterId = SelectedCounter.Id;
             CurrentCounterUser.UserId = SelectedUser.Id;
 
-            if (_counterUserService.ExistsForCounterAndUser(
-                    CurrentCounterUser.CounterId, CurrentCounterUser.UserId, CurrentCounterUser.Id))
+            try
             {
-                System.Windows.MessageBox.Show("This user is already assigned to this counter!");
-                return;
+                if (await _counterUserService.ExistsForCounterAndUserAsync(
+                        CurrentCounterUser.CounterId, CurrentCounterUser.UserId, CurrentCounterUser.Id))
+                {
+                    System.Windows.MessageBox.Show("This user is already assigned to this counter!");
+                    return;
+                }
+
+                bool success = CurrentCounterUser.Id <= 0
+                    ? await _counterUserService.InsertCounterUserAsync(CurrentCounterUser)
+                    : await _counterUserService.UpdateCounterUserAsync(CurrentCounterUser);
+
+                if (success)
+                {
+                    await LoadCounterUsersAsync(SelectedCounter.Id);
+                    ResetCounterUserForm();
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show("The counter user could not be saved.");
+                }
             }
-
-            bool success = CurrentCounterUser.Id <= 0
-                ? _counterUserService.InsertCounterUser(CurrentCounterUser)
-                : _counterUserService.UpdateCounterUser(CurrentCounterUser);
-
-            if (success)
+            catch (Exception ex)
             {
-                LoadCounterUsers(SelectedCounter.Id);
-                ResetCounterUserForm();
+                ShowError(ex);
             }
         }
 
-        private void DeleteCounterUser()
+        private async Task DeleteCounterUserAsync()
         {
             if (SelectedCounterUser == null) return;
 
             var result = System.Windows.MessageBox.Show(
                 "Remove this user from the counter?", "Confirm Delete", System.Windows.MessageBoxButton.YesNo);
 
-            if (result == System.Windows.MessageBoxResult.Yes)
+            if (result != System.Windows.MessageBoxResult.Yes) return;
+
+            try
             {
-                if (_counterUserService.DeleteCounterUser(SelectedCounterUser.Id))
+                if (await _counterUserService.DeleteCounterUserAsync(SelectedCounterUser.Id))
                 {
-                    LoadCounterUsers(SelectedCounter.Id);
+                    await LoadCounterUsersAsync(SelectedCounter.Id);
                     ResetCounterUserForm();
                 }
+                else
+                {
+                    System.Windows.MessageBox.Show("The counter user could not be removed.");
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex);
             }
         }
 
@@ -255,15 +325,15 @@ namespace MyWPFCRUDApp.ViewModels
             CurrentCounter = new MCounterNew();
             CurrentCounterUser = new MCounterUser();
 
-            CounterSaveCommand = new RelayCommand(_ => SaveCounter());
-            CounterDeleteCommand = new RelayCommand(_ => DeleteCounter(), _ => SelectedCounter != null);
+            CounterSaveCommand = new RelayCommand(async _ => await SaveCounterAsync());
+            CounterDeleteCommand = new RelayCommand(async _ => await DeleteCounterAsync(), _ => SelectedCounter != null);
             CounterResetCommand = new RelayCommand(_ => ResetCounter());
 
-            CounterUserSaveCommand = new RelayCommand(_ => SaveCounterUser());
-            CounterUserDeleteCommand = new RelayCommand(_ => DeleteCounterUser(), _ => SelectedCounterUser != null);
+            CounterUserSaveCommand = new RelayCommand(async _ => await SaveCounterUserAsync());
+            CounterUserDeleteCommand = new RelayCommand(async _ => await DeleteCounterUserAsync(), _ => SelectedCounterUser != null);
             CounterUserResetCommand = new RelayCommand(_ => ResetCounterUserForm());
 
-            LoadData();
+            _ = LoadDataAsync();
         }
     }
 }

@@ -4,6 +4,7 @@ using MyWPFCRUDApp.Services;
 using System;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Input;
 
 namespace MyWPFCRUDApp.ViewModels
@@ -13,7 +14,6 @@ namespace MyWPFCRUDApp.ViewModels
         public ICommand PettyCashSaveCommand { get; }
         public ICommand PettyCashDeleteCommand { get; }
         public ICommand PettyCashResetCommand { get; }
-       
 
         private readonly PettyCashService _pettyCashService;
         private readonly CounterService _counterService;
@@ -48,7 +48,7 @@ namespace MyWPFCRUDApp.ViewModels
                         Date = value.Date,
                         Accept = value.Accept
                     };
-                    SelectedCounter = Counters.FirstOrDefault(c => c.Id == value.CounterId);
+                    SelectedCounter = Counters?.FirstOrDefault(c => c.Id == value.CounterId);
                 }
             }
         }
@@ -67,13 +67,27 @@ namespace MyWPFCRUDApp.ViewModels
             set => SetProperty(ref _selectedCounter, value);
         }
 
-        public void LoadData()
-        {
-            var counterData = _counterService.GetCounters();
-            Counters = new ObservableCollection<MCounterNew>(counterData);
+        // Kept so any existing caller of LoadData() still compiles.
+        public void LoadData() => _ = LoadDataAsync();
 
-            var entryData = _pettyCashService.GetPettyCash();
-            PettyCashEntries = new ObservableCollection<MPettyCash>(entryData);
+        public async Task LoadDataAsync()
+        {
+            try
+            {
+                // Counters now come from the REST API.
+                var counterData = await _counterService.GetCountersAsync();
+                Counters = new ObservableCollection<MCounterNew>(counterData);
+
+                // Still the old (non-API) service until PettyCashService is converted.
+                var entryData = _pettyCashService.GetPettyCash();
+                PettyCashEntries = new ObservableCollection<MPettyCash>(entryData);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show(
+                    "Could not load data. Please check your connection and try again.\n\n" + ex.Message,
+                    "Error");
+            }
         }
 
         private void Reset()
@@ -87,7 +101,7 @@ namespace MyWPFCRUDApp.ViewModels
             SelectedCounter = null;
         }
 
-        private void Save()
+        private async Task SaveAsync()
         {
             if (SelectedCounter == null)
             {
@@ -115,27 +129,23 @@ namespace MyWPFCRUDApp.ViewModels
 
             if (success)
             {
-                LoadData();
+                await LoadDataAsync();
                 Reset();
             }
         }
 
-        private void Delete()
+        private async Task DeleteAsync()
         {
             var result = System.Windows.MessageBox.Show("Are you sure you want to delete this entry?", "Confirm Delete", System.Windows.MessageBoxButton.YesNo);
             if (result == System.Windows.MessageBoxResult.Yes)
             {
                 if (_pettyCashService.DeletePettyCash(SelectedEntry.Id))
                 {
-                    LoadData();
+                    await LoadDataAsync();
                     Reset();
                 }
             }
         }
-
-        // Flips Accept for a specific row directly from the grid,
-        // without needing to load it into the form first.
-        
 
         public PettyCashViewModel()
         {
@@ -148,12 +158,11 @@ namespace MyWPFCRUDApp.ViewModels
                 Accept = false
             };
 
-            PettyCashSaveCommand = new RelayCommand(_ => Save());
-            PettyCashDeleteCommand = new RelayCommand(_ => Delete(), _ => SelectedEntry != null);
+            PettyCashSaveCommand = new RelayCommand(async _ => await SaveAsync());
+            PettyCashDeleteCommand = new RelayCommand(async _ => await DeleteAsync(), _ => SelectedEntry != null);
             PettyCashResetCommand = new RelayCommand(_ => Reset());
-            
 
-            LoadData();
+            _ = LoadDataAsync();
         }
     }
 }

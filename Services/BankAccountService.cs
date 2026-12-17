@@ -1,86 +1,44 @@
-﻿using MySql.Data.MySqlClient;
-using MyWPFCRUDApp.Models;
+﻿using MyWPFCRUDApp.Models;
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Threading.Tasks;
 
 namespace MyWPFCRUDApp.Services
 {
     public class BankAccountService
     {
-        private string Con => DatabaseHelper.ConnectionString;
-
-        public bool InsertAccountNumber(MBankAccountMaster c)
+        // TODO: point this at your API (ideally read from config)
+        private static readonly HttpClient _http = new()
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MBankAccountMaster (
-                AccountNumber
-            ) 
-            VALUES (
-                @AccountNumber
-            )";
+            BaseAddress = new Uri("https://gripstyleapi.runasp.net/")
+        };
 
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@AccountNumber", c.AccountNumber);
-            cmd.Parameters.AddWithValue("@createdDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@modifiedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@createdBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@modifiedBy", "");
+        private const string Route = "api/bankaccounts";
 
-            return cmd.ExecuteNonQuery() > 0;
+        public async Task<List<MBankAccountMaster>> GetAccountNumberAsync()
+        {
+            return await _http.GetFromJsonAsync<List<MBankAccountMaster>>(Route)
+                   ?? new List<MBankAccountMaster>();
         }
-        public List<MBankAccountMaster> GetAccountNumber()
+
+        public async Task<bool> InsertAccountNumberAsync(MBankAccountMaster c)
         {
-            var list = new List<MBankAccountMaster>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var cmd = new MySqlCommand("SELECT * FROM MBankAccountMaster", conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new MBankAccountMaster
-                {
-                    Id = reader.GetInt32("Id"),
-                    AccountNumber = reader.GetString("AccountNumber"),
-                });
-            }
-            return list;
+            var res = await _http.PostAsJsonAsync(Route, new { c.AccountNumber });
+            return res.IsSuccessStatusCode;
         }
-        public bool UpdateUnit(MBankAccountMaster c)
+
+        public async Task<bool> UpdateUnitAsync(MBankAccountMaster c)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"UPDATE MBankAccountMaster SET 
-                AccountNumber = @AccountNumber, 
-                
-                ModifiedBy = @ModifiedBy,
-                ModifiedDate = CURRENT_TIMESTAMP
-            WHERE Id = @Id";
-
-            var cmd = new MySqlCommand(sql, conn);
-
-            // Primary Key for WHERE clause
-            cmd.Parameters.AddWithValue("@Id", c.Id);
-
-            // Basic Company Details
-            cmd.Parameters.AddWithValue("@AccountNumber", c.AccountNumber);
-
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-
-            return cmd.ExecuteNonQuery() > 0;
+            var res = await _http.PutAsJsonAsync($"{Route}/{c.Id}", new { c.AccountNumber });
+            return res.IsSuccessStatusCode;
         }
-        public bool DeleteUnit(long Id)
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"DELETE FROM MBankAccountMaster WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", Id);
 
-            return cmd.ExecuteNonQuery() > 0;
+        public async Task<bool> DeleteUnitAsync(long id)
+        {
+            var res = await _http.DeleteAsync($"{Route}/{id}");
+            return res.IsSuccessStatusCode;
         }
     }
 }

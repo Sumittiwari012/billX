@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -107,8 +108,9 @@ namespace MyWPFCRUDApp.Services
                 ? File.ReadAllText(CustomTemplatePath, Encoding.UTF8)
                 : StandardTemplate;
 
-            var lines = LoadLines(transferId);
-            var data = BuildHeader(t, lines);
+            var bill = LoadBill(transferId);
+            var lines = ToLines(bill);
+            var data = BuildHeader(t, lines, bill);
             string html = Render(template, data, lines);
 
             var outDir = Path.Combine(Folder, "out");
@@ -126,62 +128,77 @@ namespace MyWPFCRUDApp.Services
             public decimal Amount => Qty * Mrp;      // MRP value (purchase price is never shown on the bill)
         }
 
-        static List<Line> LoadLines(long transferId) =>
-            Db.Query(@"SELECT i.Barcode, i.DispatchedQty, i.Remarks,
-                              p.ProductName, p.HSNCode, p.Size, p.Colour, p.MRP,
-                              u.UnitName, c.CategoryName, sc.SubCategoryName
-                       FROM StockTransferItem i
-                       JOIN MProducts p ON p.Id = i.ProductId
-                       LEFT JOIN MUnit u ON u.Id = p.UnitId
-                       LEFT JOIN MCategory c ON c.Id = p.CategoryId
-                       LEFT JOIN MSubCategory sc ON sc.Id = p.SubCategoryId
-                       WHERE i.TransferId = @id ORDER BY i.Id",
-                r => new Line
-                {
-                    Barcode = Rd.Str(r, "Barcode"),
-                    Product = Rd.Str(r, "ProductName"),
-                    Hsn = Rd.Str(r, "HSNCode"),
-                    Unit = Rd.Str(r, "UnitName"),
-                    Category = Rd.Str(r, "CategoryName"),
-                    SubCategory = Rd.Str(r, "SubCategoryName"),
-                    Size = Rd.Str(r, "Size"),
-                    Colour = Rd.Str(r, "Colour"),
-                    Remarks = Rd.Str(r, "Remarks"),
-                    Qty = Rd.Dec(r, "DispatchedQty"),
-                    Mrp = Rd.NDec(r, "MRP") ?? 0m
-                }, ("@id", transferId));
-
-        static string LocationAddress(string type, long id)
+        // ── data from the API (one call: lines, addresses, company) ──
+        sealed class BillLineDto
         {
-            try
-            {
-                var m = StockService.Map(type);
-                return Db.Query($"SELECT Address FROM {m.LocTable} WHERE Id = @id",
-                    r => Rd.Str(r, "Address"), ("@id", id)).FirstOrDefault() ?? "";
-            }
-            catch { return ""; }
+            public string Barcode { get; set; }
+            public string Product { get; set; }
+            public string Hsn { get; set; }
+            public string Unit { get; set; }
+            public string Category { get; set; }
+            public string SubCategory { get; set; }
+            public string Size { get; set; }
+            public string Colour { get; set; }
+            public string Remarks { get; set; }
+            public decimal Qty { get; set; }
+            public decimal Mrp { get; set; }
         }
 
-        static Dictionary<string, string> BuildHeader(Models.StockTransfer t, List<Line> lines)
+        sealed class CompanyDto
+        {
+            public string CompanyName { get; set; }
+            public string Phone { get; set; }
+            public string Mobile { get; set; }
+            public string Email { get; set; }
+            public string AddressLine1 { get; set; }
+            public string AddressLine2 { get; set; }
+            public string City { get; set; }
+            public string State { get; set; }
+            public string Pincode { get; set; }
+            public string GstNumber { get; set; }
+            public string PanNumber { get; set; }
+            public string LogoPath { get; set; }
+        }
+
+        sealed class BillDataDto
+        {
+            public List<BillLineDto> Lines { get; set; } = new List<BillLineDto>();
+            public string FromAddress { get; set; }
+            public string ToAddress { get; set; }
+            public CompanyDto Company { get; set; }
+        }
+
+        static BillDataDto LoadBill(long transferId) =>
+            StockService.Send<BillDataDto>(HttpMethod.Get, $"api/StockTransfers/{transferId}/bill-data")
+            ?? throw new InvalidOperationException("Could not load the bill data from the server.");
+
+        static List<Line> ToLines(BillDataDto bill) =>
+            bill.Lines.Select(l => new Line
+            {
+                Barcode = l.Barcode,
+                Product = l.Product,
+                Hsn = l.Hsn,
+                Unit = l.Unit,
+                Category = l.Category,
+                SubCategory = l.SubCategory,
+                Size = l.Size,
+                Colour = l.Colour,
+                Remarks = l.Remarks,
+                Qty = l.Qty,
+                Mrp = l.Mrp
+            }).ToList();
+
+        static Dictionary<string, string> BuildHeader(Models.StockTransfer t, List<Line> lines, BillDataDto bill)
         {
             var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            // company (read straight from MCompanyInfo)
-            string[] c = null;
-            try
+            // company (from the API; the bill still prints if it is missing)
+            var co = bill.Company;
+            string[] c = co == null ? new string[12] : new[]
             {
-                c = Db.Query(@"SELECT CompanyName, Phone, Mobile, Email, AddressLine1, AddressLine2, City, State, Pincode,
-                                      GSTNumber, PANNumber, LogoPath
-                               FROM MCompanyInfo ORDER BY Id LIMIT 1",
-                    r => new[]
-                    {
-                        Rd.Str(r,"CompanyName"), Rd.Str(r,"Phone"), Rd.Str(r,"Mobile"), Rd.Str(r,"Email"),
-                        Rd.Str(r,"AddressLine1"), Rd.Str(r,"AddressLine2"), Rd.Str(r,"City"), Rd.Str(r,"State"),
-                        Rd.Str(r,"Pincode"), Rd.Str(r,"GSTNumber"), Rd.Str(r,"PANNumber"), Rd.Str(r,"LogoPath")
-                    }).FirstOrDefault();
-            }
-            catch { }
-            c ??= new string[12];
+                co.CompanyName, co.Phone, co.Mobile, co.Email, co.AddressLine1, co.AddressLine2,
+                co.City, co.State, co.Pincode, co.GstNumber, co.PanNumber, co.LogoPath
+            };
             string J(params string[] p) => string.Join(", ", p.Where(x => !string.IsNullOrWhiteSpace(x)));
 
             d["CompanyName"] = c[0] ?? "";
@@ -199,10 +216,10 @@ namespace MyWPFCRUDApp.Services
             d["Status"] = t.Status ?? "";
             d["FromType"] = t.FromType ?? "";
             d["FromName"] = t.FromName ?? "";
-            d["FromAddress"] = LocationAddress(t.FromType, t.FromId);
+            d["FromAddress"] = bill.FromAddress ?? "";
             d["ToType"] = t.ToType ?? "";
             d["ToName"] = t.ToName ?? "";
-            d["ToAddress"] = LocationAddress(t.ToType, t.ToId);
+            d["ToAddress"] = bill.ToAddress ?? "";
             d["DispatchedBy"] = t.DispatchedBy ?? t.CreatedBy ?? "";
             d["SignatureImg"] = SignatureHtml();
             d["Remarks"] = t.Remarks ?? "";

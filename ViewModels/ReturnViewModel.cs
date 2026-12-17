@@ -27,7 +27,6 @@ namespace MyWPFCRUDApp.ViewModels
         public long ProductId { get; set; }
         public string? ProductName { get; set; }
         public string? Barcode { get; set; }
-        
 
         /// <summary>
         /// Quantity originally purchased on the linked purchase invoice.
@@ -36,11 +35,9 @@ namespace MyWPFCRUDApp.ViewModels
         public double? PurchasedQuantity { get; set; }
 
         private double _quantity;
-
         public double Quantity
         {
             get => _quantity;
-
             set
             {
                 if (SetProperty(ref _quantity, value))
@@ -52,11 +49,9 @@ namespace MyWPFCRUDApp.ViewModels
         }
 
         private decimal _purchasePrice;
-
         public decimal PurchasePrice
         {
             get => _purchasePrice;
-
             set
             {
                 if (SetProperty(ref _purchasePrice, value))
@@ -71,7 +66,6 @@ namespace MyWPFCRUDApp.ViewModels
             Math.Round((decimal)Quantity * PurchasePrice, 2);
 
         private string? _batch;
-
         public string? Batch
         {
             get => _batch;
@@ -79,7 +73,6 @@ namespace MyWPFCRUDApp.ViewModels
         }
 
         private DateTime? _mfgDate;
-
         public DateTime? MfgDate
         {
             get => _mfgDate;
@@ -87,7 +80,6 @@ namespace MyWPFCRUDApp.ViewModels
         }
 
         private DateTime? _expDate;
-
         public DateTime? ExpDate
         {
             get => _expDate;
@@ -95,7 +87,6 @@ namespace MyWPFCRUDApp.ViewModels
         }
 
         private string? _reason;
-
         public string? Reason
         {
             get => _reason;
@@ -118,9 +109,7 @@ namespace MyWPFCRUDApp.ViewModels
             };
         }
 
-        public static ReturnLineItem From(
-            MPurchaseReturnDetail d,
-            Action? onChanged)
+        public static ReturnLineItem From(MPurchaseReturnDetail d, Action? onChanged)
         {
             return new ReturnLineItem(onChanged)
             {
@@ -144,95 +133,78 @@ namespace MyWPFCRUDApp.ViewModels
     public class ReturnViewModel : BaseViewModel
     {
         // ── Services ────────────────────────────────────────────────────────
+        // PurchaseReturnService now talks to the API and also exposes the
+        // supplier / purchase lookups this screen needs.
         private readonly PurchaseReturnService _returnService;
-        private readonly SupplierService _supplierService;
+
+        // Still needed only because ReturnScanViewModel's constructor takes it.
         private readonly PurchaseService _purchaseService;
 
 
         // ── Edit state ──────────────────────────────────────────────────────
         private long _editingMasterId = 0;
         private bool _returnSaved = false;
-
         private decimal _originalReturnTotal = 0m;
-
         private string _linkedInvoiceNumber = string.Empty;
-        // ── Scan & bill matching ─────────────────────────────────────
+
+        // ── Scan & bill matching ────────────────────────────────────────────
         public ReturnScanViewModel Scan { get; }
 
         // ── Commands ────────────────────────────────────────────────────────
         public ICommand RemoveItemCommand { get; }
-
         public ICommand LoadFromInvoiceCommand { get; }
-
         public ICommand ClearInvoiceLinkCommand { get; }
-
         public ICommand SaveReturnCommand { get; }
-
         public ICommand ResetCommand { get; }
-
         public ICommand ToggleHistoryCommand { get; }
-
         public ICommand LoadHistoryReturnCommand { get; }
-
         public ICommand DeleteReturnCommand { get; }
 
 
         // ── Suppliers ───────────────────────────────────────────────────────
         private ObservableCollection<MSupplier> _suppliers = new();
-
         public ObservableCollection<MSupplier> Suppliers
         {
             get => _suppliers;
             set => SetProperty(ref _suppliers, value);
         }
 
-
         // ── Return items ────────────────────────────────────────────────────
         private ObservableCollection<ReturnLineItem> _returnItems = new();
-
         public ObservableCollection<ReturnLineItem> ReturnItems
         {
             get => _returnItems;
             set => SetProperty(ref _returnItems, value);
         }
 
-
         // ── Purchase invoices ───────────────────────────────────────────────
         private ObservableCollection<MPurchaseMaster> _supplierInvoices = new();
-
         public ObservableCollection<MPurchaseMaster> SupplierInvoices
         {
             get => _supplierInvoices;
             set => SetProperty(ref _supplierInvoices, value);
         }
 
-
         // ── Return history ──────────────────────────────────────────────────
         private ObservableCollection<MPurchaseReturnMaster> _supplierHistory = new();
-
         public ObservableCollection<MPurchaseReturnMaster> SupplierHistory
         {
             get => _supplierHistory;
             set => SetProperty(ref _supplierHistory, value);
         }
 
-
         private bool _isHistoryOpen;
-
         public bool IsHistoryOpen
         {
             get => _isHistoryOpen;
             set => SetProperty(ref _isHistoryOpen, value);
         }
 
-
         // ── Header ──────────────────────────────────────────────────────────
         private string _returnInvoiceNumber = string.Empty;
-
         public string ReturnInvoiceNumber
         {
             get => _returnInvoiceNumber;
-
             set
             {
                 if (SetProperty(ref _returnInvoiceNumber, value))
@@ -240,42 +212,31 @@ namespace MyWPFCRUDApp.ViewModels
             }
         }
 
-
         private DateTime _returnDate = DateTime.Now;
-
         public DateTime ReturnDate
         {
             get => _returnDate;
             set => SetProperty(ref _returnDate, value);
         }
 
-
         private string _remarks = string.Empty;
-
         public string Remarks
         {
             get => _remarks;
             set => SetProperty(ref _remarks, value);
         }
 
-
-        public bool IsEditMode =>
-            _editingMasterId > 0;
-
+        public bool IsEditMode => _editingMasterId > 0;
 
         public string ModeText =>
-            IsEditMode
-                ? $"Editing {ReturnInvoiceNumber}"
-                : "New return";
+            IsEditMode ? $"Editing {ReturnInvoiceNumber}" : "New return";
 
 
         // ── Supplier ────────────────────────────────────────────────────────
         private MSupplier? _selectedSupplier;
-
         public MSupplier? SelectedSupplier
         {
             get => _selectedSupplier;
-
             set
             {
                 if (SetProperty(ref _selectedSupplier, value))
@@ -286,48 +247,41 @@ namespace MyWPFCRUDApp.ViewModels
 
                     if (value != null)
                     {
-                        decimal fresh =
-                            _supplierService
-                                .RecalculateAndUpdateSupplierBalance(value.Id);
-
-                        SupplierBalance = fresh;
-
-                        value.CurrentBalance = fresh;
+                        try
+                        {
+                            decimal fresh = _returnService.RecalculateSupplierBalance(value.Id);
+                            SupplierBalance = fresh;
+                            value.CurrentBalance = fresh;
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"[Return.SelectedSupplier/balance] {ex.Message}");
+                            SupplierBalance = value.CurrentBalance;
+                        }
 
                         LoadSupplierData();
                     }
                     else
                     {
                         SupplierBalance = 0;
-
-                        SupplierHistory =
-                            new ObservableCollection<MPurchaseReturnMaster>();
-
-                        SupplierInvoices =
-                            new ObservableCollection<MPurchaseMaster>();
+                        SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>();
+                        SupplierInvoices = new ObservableCollection<MPurchaseMaster>();
                     }
 
-                    // Supplier selection should NOT control whether
-                    // history can be opened.
                     OnPropertyChanged(nameof(SupplierHintVisibility));
                 }
             }
         }
 
-
         public Visibility SupplierHintVisibility =>
-            SelectedSupplier == null
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+            SelectedSupplier == null ? Visibility.Visible : Visibility.Collapsed;
 
 
         // ── Supplier balance ────────────────────────────────────────────────
         private decimal _supplierBalance;
-
         public decimal SupplierBalance
         {
             get => _supplierBalance;
-
             set
             {
                 if (SetProperty(ref _supplierBalance, value))
@@ -335,35 +289,21 @@ namespace MyWPFCRUDApp.ViewModels
             }
         }
 
-
-        /// <summary>
-        /// Projected supplier balance after the current return.
-        /// </summary>
+        /// <summary>Projected supplier balance after the current return.</summary>
         public decimal ProjectedBalance =>
-            SupplierBalance -
-            (TotalAmount - _originalReturnTotal);
+            SupplierBalance - (TotalAmount - _originalReturnTotal);
 
 
         // ── Original purchase invoice ───────────────────────────────────────
         private MPurchaseMaster? _selectedSupplierInvoice;
-
         public MPurchaseMaster? SelectedSupplierInvoice
         {
             get => _selectedSupplierInvoice;
-
             set
             {
                 if (SetProperty(ref _selectedSupplierInvoice, value))
                 {
-                    if (value != null)
-                    {
-                        _linkedInvoiceNumber =
-                            value.InvoiceNumber ?? string.Empty;
-                    }
-                    else
-                    {
-                        _linkedInvoiceNumber = string.Empty;
-                    }
+                    _linkedInvoiceNumber = value?.InvoiceNumber ?? string.Empty;
 
                     OnPropertyChanged(nameof(LinkedInvoiceDisplay));
                     OnPropertyChanged(nameof(HasLinkedInvoice));
@@ -371,21 +311,17 @@ namespace MyWPFCRUDApp.ViewModels
             }
         }
 
-
         public bool HasLinkedInvoice =>
             !string.IsNullOrWhiteSpace(_linkedInvoiceNumber);
-
 
         public string LinkedInvoiceDisplay =>
             HasLinkedInvoice
                 ? $"Linked to purchase invoice {_linkedInvoiceNumber}"
                 : "No original purchase invoice selected";
 
-
         private void ClearInvoiceLink()
         {
             _selectedSupplierInvoice = null;
-
             _linkedInvoiceNumber = string.Empty;
 
             OnPropertyChanged(nameof(SelectedSupplierInvoice));
@@ -396,11 +332,9 @@ namespace MyWPFCRUDApp.ViewModels
 
         // ── Totals ──────────────────────────────────────────────────────────
         private decimal _totalAmount;
-
         public decimal TotalAmount
         {
             get => _totalAmount;
-
             private set
             {
                 if (SetProperty(ref _totalAmount, value))
@@ -408,18 +342,14 @@ namespace MyWPFCRUDApp.ViewModels
             }
         }
 
-
         private double _totalQuantity;
-
         public double TotalQuantity
         {
             get => _totalQuantity;
             private set => SetProperty(ref _totalQuantity, value);
         }
 
-
         private int _itemCount;
-
         public int ItemCount
         {
             get => _itemCount;
@@ -433,57 +363,22 @@ namespace MyWPFCRUDApp.ViewModels
         public ReturnViewModel()
         {
             _returnService = new PurchaseReturnService();
-
-            _supplierService = new SupplierService();
-
             _purchaseService = new PurchaseService();
 
             Scan = new ReturnScanViewModel(
-    _purchaseService,
-    _returnService,
-    () => Suppliers.ToDictionary(s => (long)s.Id, s => s.SupplierName ?? ""),
-    ApplyBillCandidate);
-            RemoveItemCommand =
-                new RelayCommand(
-                    p => RemoveItem(p as ReturnLineItem));
+                _purchaseService,
+                _returnService,
+                () => Suppliers.ToDictionary(s => (long)s.Id, s => s.SupplierName ?? ""),
+                ApplyBillCandidate);
 
-
-            LoadFromInvoiceCommand =
-                new RelayCommand(
-                    _ => LoadItemsFromInvoice());
-
-
-            ClearInvoiceLinkCommand =
-                new RelayCommand(
-                    _ => ClearInvoiceLink());
-
-
-            SaveReturnCommand =
-                new RelayCommand(
-                    _ => SaveReturn());
-
-
-            ResetCommand =
-                new RelayCommand(
-                    _ => ResetForm());
-
-
-            ToggleHistoryCommand =
-                new RelayCommand(
-                    _ => ToggleHistory());
-
-
-            LoadHistoryReturnCommand =
-                new RelayCommand(
-                    p => LoadHistoryReturn(
-                        p as MPurchaseReturnMaster));
-
-
-            DeleteReturnCommand =
-                new RelayCommand(
-                    p => DeleteReturn(
-                        p as MPurchaseReturnMaster));
-
+            RemoveItemCommand = new RelayCommand(p => RemoveItem(p as ReturnLineItem));
+            LoadFromInvoiceCommand = new RelayCommand(_ => LoadItemsFromInvoice());
+            ClearInvoiceLinkCommand = new RelayCommand(_ => ClearInvoiceLink());
+            SaveReturnCommand = new RelayCommand(_ => SaveReturn());
+            ResetCommand = new RelayCommand(_ => ResetForm());
+            ToggleHistoryCommand = new RelayCommand(_ => ToggleHistory());
+            LoadHistoryReturnCommand = new RelayCommand(p => LoadHistoryReturn(p as MPurchaseReturnMaster));
+            DeleteReturnCommand = new RelayCommand(p => DeleteReturn(p as MPurchaseReturnMaster));
 
             InitializeData();
         }
@@ -495,87 +390,51 @@ namespace MyWPFCRUDApp.ViewModels
         private void InitializeData()
         {
             _editingMasterId = 0;
-
             _returnSaved = false;
-
             _originalReturnTotal = 0m;
-
 
             string nextNumber = string.Empty;
 
-            try
-            {
-                long count =
-                    _returnService.GetReturnCount();
-
-                nextNumber =
-                    $"MR{count + 1}";
-            }
-            catch
-            {
-                // Keep empty if the number could not be generated.
-            }
-
+            // The server generates the next return number.
+            try { nextNumber = _returnService.GetNextReturnNumber(); }
+            catch { /* keep empty if the number could not be generated */ }
 
             ReturnInvoiceNumber = nextNumber;
-
             ReturnDate = DateTime.Now;
-
             Remarks = string.Empty;
 
-
-            ReturnItems =
-                new ObservableCollection<ReturnLineItem>();
-
-
-            SupplierHistory =
-                new ObservableCollection<MPurchaseReturnMaster>();
-
-
-            SupplierInvoices =
-                new ObservableCollection<MPurchaseMaster>();
-
+            ReturnItems = new ObservableCollection<ReturnLineItem>();
+            SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>();
+            SupplierInvoices = new ObservableCollection<MPurchaseMaster>();
 
             ClearInvoiceLink();
 
-
             try
             {
-                Suppliers =
-                    new ObservableCollection<MSupplier>(
-                        _supplierService.GetAllSuppliers());
+                Suppliers = new ObservableCollection<MSupplier>(_returnService.GetAllSuppliers());
             }
             catch (Exception ex)
             {
                 MessageBox.Show(
                     $"Could not load suppliers:\n\n{ex.Message}",
-                    "Load Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                    "Load Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
-
 
             RecalculateTotal();
 
-
             OnPropertyChanged(nameof(IsEditMode));
-
             OnPropertyChanged(nameof(ModeText));
-
             OnPropertyChanged(nameof(ProjectedBalance));
         }
-
 
         private void ResetForm()
         {
             InitializeData();
 
             _selectedSupplier = null;
-
             OnPropertyChanged(nameof(SelectedSupplier));
 
             SupplierBalance = 0;
-
             IsHistoryOpen = false;
 
             OnPropertyChanged(nameof(SupplierHintVisibility));
@@ -590,46 +449,32 @@ namespace MyWPFCRUDApp.ViewModels
             if (SelectedSupplier == null)
                 return;
 
+            var supplierId = SelectedSupplier.Id;
 
             // Purchase return history for this supplier.
             try
             {
-                SupplierHistory =
-                    new ObservableCollection<MPurchaseReturnMaster>(
-                        _returnService.GetFilteredReturns(
-                            supplierId: SelectedSupplier.Id));
+                SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>(
+                    _returnService.GetFilteredReturns(supplierId: supplierId));
             }
             catch (Exception ex)
             {
-                Console.WriteLine(
-                    $"[Return.LoadSupplierData/history] {ex.Message}");
-
-                SupplierHistory =
-                    new ObservableCollection<MPurchaseReturnMaster>();
+                Console.WriteLine($"[Return.LoadSupplierData/history] {ex.Message}");
+                SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>();
             }
 
-
-            // Purchase invoices for this supplier.
+            // Purchase invoices (with lines) for this supplier — filtered on the server.
             try
             {
-                var supplierId =
-                    SelectedSupplier.Id;
-
-                SupplierInvoices =
-                    new ObservableCollection<MPurchaseMaster>(
-                        _purchaseService
-                            .GetFilteredPurchases()
-                            .Where(p => p.SupplierId == supplierId)
-                            .OrderByDescending(
-                                p => p.PurchaseDate));
+                SupplierInvoices = new ObservableCollection<MPurchaseMaster>(
+                    _returnService
+                        .GetPurchasesWithDetails(supplierId)
+                        .OrderByDescending(p => p.PurchaseDate));
             }
             catch (Exception ex)
             {
-                Console.WriteLine(
-                    $"[Return.LoadSupplierData/invoices] {ex.Message}");
-
-                SupplierInvoices =
-                    new ObservableCollection<MPurchaseMaster>();
+                Console.WriteLine($"[Return.LoadSupplierData/invoices] {ex.Message}");
+                SupplierInvoices = new ObservableCollection<MPurchaseMaster>();
             }
         }
 
@@ -639,16 +484,9 @@ namespace MyWPFCRUDApp.ViewModels
         // ════════════════════════════════════════════════════════════════════════
         public void RecalculateTotal()
         {
-            TotalAmount =
-                Math.Round(
-                    ReturnItems?.Sum(i => i.Amount) ?? 0m,
-                    2);
-
-            TotalQuantity =
-                ReturnItems?.Sum(i => i.Quantity) ?? 0;
-
-            ItemCount =
-                ReturnItems?.Count ?? 0;
+            TotalAmount = Math.Round(ReturnItems?.Sum(i => i.Amount) ?? 0m, 2);
+            TotalQuantity = ReturnItems?.Sum(i => i.Quantity) ?? 0;
+            ItemCount = ReturnItems?.Count ?? 0;
 
             OnPropertyChanged(nameof(ProjectedBalance));
         }
@@ -659,14 +497,10 @@ namespace MyWPFCRUDApp.ViewModels
         // ════════════════════════════════════════════════════════════════════════
         private void RemoveItem(ReturnLineItem? item)
         {
-            if (item == null)
-                return;
-
-            if (!ReturnItems.Contains(item))
-                return;
+            if (item == null) return;
+            if (!ReturnItems.Contains(item)) return;
 
             ReturnItems.Remove(item);
-
             RecalculateTotal();
         }
 
@@ -719,33 +553,25 @@ namespace MyWPFCRUDApp.ViewModels
 
             RecalculateTotal();
         }
+
         private void LoadItemsFromInvoice()
         {
             if (SelectedSupplier == null)
             {
-                MessageBox.Show(
-                    "Please select a supplier first.",
-                    "Supplier Required",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-
+                MessageBox.Show("Please select a supplier first.", "Supplier Required",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-
-            var invoice =
-                SelectedSupplierInvoice;
+            var invoice = SelectedSupplierInvoice;
 
             if (invoice == null)
             {
-                MessageBox.Show(
-                    "Please select an original purchase invoice first.",
-                    "Load Items",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-
+                MessageBox.Show("Please select an original purchase invoice first.", "Load Items",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
+
             List<ReturnableLine> lines;
             try
             {
@@ -768,25 +594,19 @@ namespace MyWPFCRUDApp.ViewModels
                 return;
             }
 
-
             if (ReturnItems.Any())
             {
-                var confirm =
-                    MessageBox.Show(
-                        "This will replace the items currently in the return " +
-                        $"with the items from invoice {invoice.InvoiceNumber}.\n\n" +
-                        "Continue?",
-                        "Replace Items",
-                        MessageBoxButton.YesNo,
-                        MessageBoxImage.Question);
+                var confirm = MessageBox.Show(
+                    "This will replace the items currently in the return " +
+                    $"with the items from invoice {invoice.InvoiceNumber}.\n\n" +
+                    "Continue?",
+                    "Replace Items", MessageBoxButton.YesNo, MessageBoxImage.Question);
 
                 if (confirm != MessageBoxResult.Yes)
                     return;
             }
 
-
             ReturnItems.Clear();
-
 
             foreach (var l in lines)
             {
@@ -805,9 +625,7 @@ namespace MyWPFCRUDApp.ViewModels
                 });
             }
 
-
             RecalculateTotal();
-
 
             MessageBox.Show(
                 $"✔ {ReturnItems.Count} item(s) loaded from " +
@@ -815,20 +633,13 @@ namespace MyWPFCRUDApp.ViewModels
                 "Quantities default to the full purchased amount. " +
                 "Lower the quantity for a partial return, or remove " +
                 "lines you are not returning.",
-                "Items Loaded",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+                "Items Loaded", MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
 
         // ════════════════════════════════════════════════════════════════════════
-        // HISTORY
-        // ════════════════════════════════════════════════════════════════════════
-        //
-        // IMPORTANT:
-        // History no longer requires a supplier.
-        //
-        // GetFilteredReturns() without supplierId returns ALL returns.
+        // HISTORY — not tied to a supplier; GetFilteredReturns() with no
+        // supplierId returns ALL returns.
         // ════════════════════════════════════════════════════════════════════════
         private void ToggleHistory()
         {
@@ -838,29 +649,19 @@ namespace MyWPFCRUDApp.ViewModels
                 return;
             }
 
-
             try
             {
-                // No supplier filter.
-                // This loads return history for ALL suppliers.
-                SupplierHistory =
-                    new ObservableCollection<MPurchaseReturnMaster>(
-                        _returnService.GetFilteredReturns());
-
+                SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>(
+                    _returnService.GetFilteredReturns());
 
                 IsHistoryOpen = true;
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
-                    $"Could not load return history:\n\n{ex.Message}",
-                    "History Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                MessageBox.Show($"Could not load return history:\n\n{ex.Message}",
+                    "History Error", MessageBoxButton.OK, MessageBoxImage.Error);
 
-                SupplierHistory =
-                    new ObservableCollection<MPurchaseReturnMaster>();
-
+                SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>();
                 IsHistoryOpen = true;
             }
         }
@@ -869,109 +670,67 @@ namespace MyWPFCRUDApp.ViewModels
         // ════════════════════════════════════════════════════════════════════════
         // Open history return
         // ════════════════════════════════════════════════════════════════════════
-        private void LoadHistoryReturn(
-            MPurchaseReturnMaster? master)
+        private void LoadHistoryReturn(MPurchaseReturnMaster? master)
         {
             if (master == null)
                 return;
 
-
             _returnSaved = false;
+            _originalReturnTotal = master.TotalAmount;
+            _editingMasterId = master.Id;
 
-            _originalReturnTotal =
-                master.TotalAmount;
-
-            _editingMasterId =
-                master.Id;
-
-
-            ReturnInvoiceNumber =
-                master.ReturnInvoiceNumber;
-
-            ReturnDate =
-                master.ReturnDate;
-
-            Remarks =
-                master.Remarks ?? string.Empty;
-
+            ReturnInvoiceNumber = master.ReturnInvoiceNumber;
+            ReturnDate = master.ReturnDate;
+            Remarks = master.Remarks ?? string.Empty;
 
             // Find supplier.
-            var matchedSupplier =
-                Suppliers.FirstOrDefault(
-                    s => s.Id == master.SupplierId);
-
+            var matchedSupplier = Suppliers.FirstOrDefault(s => s.Id == master.SupplierId);
 
             if (matchedSupplier != null)
             {
                 // Set backing field directly so changing supplier
                 // does not clear the invoice while loading history.
-                _selectedSupplier =
-                    matchedSupplier;
+                _selectedSupplier = matchedSupplier;
 
-                OnPropertyChanged(
-                    nameof(SelectedSupplier));
+                OnPropertyChanged(nameof(SelectedSupplier));
+                OnPropertyChanged(nameof(SupplierHintVisibility));
 
-                OnPropertyChanged(
-                    nameof(SupplierHintVisibility));
-
-
-                SupplierBalance =
-                    _supplierService
-                        .RecalculateAndUpdateSupplierBalance(
-                            matchedSupplier.Id);
-
+                try
+                {
+                    SupplierBalance = _returnService.RecalculateSupplierBalance(matchedSupplier.Id);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Return.LoadHistoryReturn/balance] {ex.Message}");
+                    SupplierBalance = matchedSupplier.CurrentBalance;
+                }
 
                 LoadSupplierData();
             }
 
-
             // Restore original invoice link.
-            _linkedInvoiceNumber =
-                master.InvoiceNumber ?? string.Empty;
-
+            _linkedInvoiceNumber = master.InvoiceNumber ?? string.Empty;
 
             _selectedSupplierInvoice =
-                SupplierInvoices.FirstOrDefault(
-                    i => string.Equals(
-                        i.InvoiceNumber,
-                        _linkedInvoiceNumber,
-                        StringComparison.OrdinalIgnoreCase));
+                SupplierInvoices.FirstOrDefault(i => string.Equals(
+                    i.InvoiceNumber, _linkedInvoiceNumber, StringComparison.OrdinalIgnoreCase));
 
-
-            OnPropertyChanged(
-                nameof(SelectedSupplierInvoice));
-
-            OnPropertyChanged(
-                nameof(LinkedInvoiceDisplay));
-
-            OnPropertyChanged(
-                nameof(HasLinkedInvoice));
-
+            OnPropertyChanged(nameof(SelectedSupplierInvoice));
+            OnPropertyChanged(nameof(LinkedInvoiceDisplay));
+            OnPropertyChanged(nameof(HasLinkedInvoice));
 
             // Restore return details.
-            ReturnItems =
-                new ObservableCollection<ReturnLineItem>(
-                    master.MPurchaseReturnDetail
-                        .Select(
-                            d => ReturnLineItem.From(
-                                d,
-                                RecalculateTotal)));
-
+            ReturnItems = new ObservableCollection<ReturnLineItem>(
+                master.MPurchaseReturnDetail
+                    .Select(d => ReturnLineItem.From(d, RecalculateTotal)));
 
             RecalculateTotal();
 
-
             IsHistoryOpen = false;
 
-
-            OnPropertyChanged(
-                nameof(IsEditMode));
-
-            OnPropertyChanged(
-                nameof(ModeText));
-
-            OnPropertyChanged(
-                nameof(ProjectedBalance));
+            OnPropertyChanged(nameof(IsEditMode));
+            OnPropertyChanged(nameof(ModeText));
+            OnPropertyChanged(nameof(ProjectedBalance));
         }
 
 
@@ -985,237 +744,119 @@ namespace MyWPFCRUDApp.ViewModels
                 MessageBox.Show(
                     "This return has already been saved.\n\n" +
                     "Click Reset to start a new return.",
-                    "Return Already Saved",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-
+                    "Return Already Saved", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-
 
             if (SelectedSupplier == null)
             {
-                MessageBox.Show(
-                    "Please select a supplier.",
-                    "Supplier Required",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-
+                MessageBox.Show("Please select a supplier.", "Supplier Required",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-
 
             if (SelectedSupplierInvoice == null ||
                 string.IsNullOrWhiteSpace(_linkedInvoiceNumber))
             {
                 MessageBox.Show(
-                    "Please select an original purchase invoice " +
-                    "and load its items.",
-                    "Original Invoice Required",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-
+                    "Please select an original purchase invoice and load its items.",
+                    "Original Invoice Required", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-
 
             if (!ReturnItems.Any())
             {
                 MessageBox.Show(
-                    "Please load at least one item from the " +
-                    "original purchase invoice.",
-                    "No Items",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-
+                    "Please load at least one item from the original purchase invoice.",
+                    "No Items", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-
             // Validate quantities.
-            var zeroQty =
-                ReturnItems.FirstOrDefault(
-                    i => i.Quantity <= 0);
-
+            var zeroQty = ReturnItems.FirstOrDefault(i => i.Quantity <= 0);
             if (zeroQty != null)
             {
                 MessageBox.Show(
-                    $"'{zeroQty.ProductName}' has a quantity " +
-                    "of 0 or less.\n\n" +
+                    $"'{zeroQty.ProductName}' has a quantity of 0 or less.\n\n" +
                     "Enter a valid quantity or remove the line.",
-                    "Invalid Quantity",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-
+                    "Invalid Quantity", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
-
             // Prevent returning more than the invoice quantity.
-            var overReturn =
-                ReturnItems.FirstOrDefault(
-                    i =>
-                        i.PurchasedQuantity.HasValue &&
-                        i.Quantity >
-                        i.PurchasedQuantity.Value);
-
+            var overReturn = ReturnItems.FirstOrDefault(i =>
+                i.PurchasedQuantity.HasValue && i.Quantity > i.PurchasedQuantity.Value);
 
             if (overReturn != null)
             {
                 MessageBox.Show(
                     $"'{overReturn.ProductName}': you're returning {overReturn.Quantity}, but only " +
                     $"{overReturn.PurchasedQuantity} can still be returned on invoice {_linkedInvoiceNumber}.",
-                    "Quantity Too High",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-
+                    "Quantity Too High", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-
 
             RecalculateTotal();
 
+            var master = new MPurchaseReturnMaster
+            {
+                ReturnInvoiceNumber = ReturnInvoiceNumber,
+                InvoiceNumber = _linkedInvoiceNumber,
+                SupplierId = SelectedSupplier.Id,
+                ReturnDate = ReturnDate,
+                TotalAmount = TotalAmount,
+                Remarks = string.IsNullOrWhiteSpace(Remarks) ? null : Remarks.Trim(),
+                MPurchaseReturnDetail = ReturnItems.Select(i => i.ToDetail()).ToList()
+            };
 
-            var master =
-                new MPurchaseReturnMaster
-                {
-                    ReturnInvoiceNumber =
-                        ReturnInvoiceNumber,
+            bool wasEditing = _editingMasterId > 0;
 
-                    InvoiceNumber =
-                        _linkedInvoiceNumber,
-
-                    SupplierId =
-                        SelectedSupplier.Id,
-
-                    ReturnDate =
-                        ReturnDate,
-
-                    TotalAmount =
-                        TotalAmount,
-
-                    Remarks =
-                        string.IsNullOrWhiteSpace(Remarks)
-                            ? null
-                            : Remarks.Trim(),
-
-                    MPurchaseReturnDetail =
-                        ReturnItems
-                            .Select(i => i.ToDetail())
-                            .ToList()
-                };
-
-
-            bool success;
-
+            SaveReturnResult result;
             try
             {
-                if (_editingMasterId > 0)
-                {
-                    success =
-                        _returnService.UpdateReturn(
-                            _editingMasterId,
-                            master);
-                }
-                else
-                {
-                    success =
-                        _returnService.AddReturn(master);
-                }
+                result = wasEditing
+                    ? _returnService.UpdateReturn(_editingMasterId, master)
+                    : _returnService.AddReturn(master);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
-                    $"Failed to save return:\n\n{ex.Message}",
-                    "Save Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-
+                MessageBox.Show($"Failed to save return:\n\n{ex.Message}",
+                    "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
 
+            // The server already adjusted the supplier balance in the same
+            // transaction, so just show the balance it sends back. Do NOT call
+            // AdjustSupplierBalance here — that would apply the change twice.
+            SupplierBalance = result.SupplierBalance;
+            SelectedSupplier.CurrentBalance = result.SupplierBalance;
 
-            if (!success)
-            {
-                MessageBox.Show(
-                    "Error occurred while saving the return.",
-                    "Save Failed",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-
-                return;
-            }
-
-
-            // Supplier balance adjustment.
-            //
-            // A return reduces the amount owed to the supplier.
-            //
-            // New return:
-            //     difference = total - 0
-            //
-            // Edited return:
-            //     difference = new total - old total
-            //
-            // Therefore supplier balance changes by -difference.
-            decimal difference =
-                master.TotalAmount -
-                _originalReturnTotal;
-
-
-            if (difference != 0)
-            {
-                decimal newBalance =
-                    _supplierService
-                        .AdjustSupplierBalance(
-                            SelectedSupplier.Id,
-                            -difference);
-
-                SupplierBalance =
-                    newBalance;
-
-                SelectedSupplier.CurrentBalance =
-                    newBalance;
-            }
-
-
-            _originalReturnTotal =
-                master.TotalAmount;
-
+            _originalReturnTotal = master.TotalAmount;
             _returnSaved = true;
 
+            OnPropertyChanged(nameof(ProjectedBalance));
 
-            OnPropertyChanged(
-                nameof(ProjectedBalance));
-
-
-            // Refresh history.
-            //
-            // Since history is now global, this does not depend
-            // on supplier selection.
+            // Refresh history (global, not tied to a supplier).
             try
             {
-                SupplierHistory =
-                    new ObservableCollection<MPurchaseReturnMaster>(
-                        _returnService.GetFilteredReturns());
+                SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>(
+                    _returnService.GetFilteredReturns());
             }
             catch
             {
-                // Do not fail a successful save just because
-                // history refresh failed.
+                // Don't fail a successful save just because the history refresh failed.
             }
-
 
             int leftOver = 0;
 
-            if (_editingMasterId == 0 && Scan.HasPool)
+            if (!wasEditing && Scan.HasPool)
             {
                 Scan.Consume(ReturnItems.Select(i => (i.Barcode, i.Quantity)));
                 leftOver = Scan.Pool.Count;
             }
 
             MessageBox.Show(
-                (_editingMasterId > 0
+                (wasEditing
                     ? "✔ Return updated successfully!"
                     : "✔ Return recorded and stock updated!") +
                 (leftOver > 0
@@ -1231,128 +872,60 @@ namespace MyWPFCRUDApp.ViewModels
         // ════════════════════════════════════════════════════════════════════════
         // DELETE
         // ════════════════════════════════════════════════════════════════════════
-        private void DeleteReturn(
-            MPurchaseReturnMaster? target)
+        private void DeleteReturn(MPurchaseReturnMaster? target)
         {
             long id;
-
-            decimal total;
-
             long supplierId;
-
             string number;
-
             bool isCurrentlyLoaded;
-
 
             if (target != null)
             {
-                id =
-                    target.Id;
-
-                total =
-                    target.TotalAmount;
-
-                supplierId =
-                    target.SupplierId;
-
-                number =
-                    target.ReturnInvoiceNumber;
-
-                isCurrentlyLoaded =
-                    _editingMasterId ==
-                    target.Id;
+                id = target.Id;
+                supplierId = target.SupplierId;
+                number = target.ReturnInvoiceNumber;
+                isCurrentlyLoaded = _editingMasterId == target.Id;
             }
-            else if (
-                _editingMasterId > 0 &&
-                SelectedSupplier != null)
+            else if (_editingMasterId > 0 && SelectedSupplier != null)
             {
-                id =
-                    _editingMasterId;
-
-                total =
-                    _originalReturnTotal;
-
-                supplierId =
-                    SelectedSupplier.Id;
-
-                number =
-                    ReturnInvoiceNumber;
-
-                isCurrentlyLoaded =
-                    true;
+                id = _editingMasterId;
+                supplierId = SelectedSupplier.Id;
+                number = ReturnInvoiceNumber;
+                isCurrentlyLoaded = true;
             }
             else
             {
                 return;
             }
 
-
-            var confirm =
-                MessageBox.Show(
-                    $"Delete return {number}?\n\n" +
-                    "The returned stock will be added back and " +
-                    "the supplier's balance restored.\n\n" +
-                    "This cannot be undone.",
-                    "Confirm Delete",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning);
-
+            var confirm = MessageBox.Show(
+                $"Delete return {number}?\n\n" +
+                "The returned stock will be added back and " +
+                "the supplier's balance restored.\n\n" +
+                "This cannot be undone.",
+                "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Warning);
 
             if (confirm != MessageBoxResult.Yes)
                 return;
 
-
-            bool deleted;
-
+            SaveReturnResult res;
             try
             {
-                deleted =
-                    _returnService.DeleteReturn(id);
+                res = _returnService.DeleteReturn(id);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
-                    $"Failed to delete return:\n\n{ex.Message}",
-                    "Delete Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-
+                MessageBox.Show($"Failed to delete return:\n\n{ex.Message}",
+                    "Delete Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
 
-
-            if (!deleted)
+            // The server already restored the supplier balance.
+            if (SelectedSupplier != null && SelectedSupplier.Id == supplierId)
             {
-                MessageBox.Show(
-                    "The return could not be deleted.",
-                    "Delete Failed",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-
-                return;
+                SupplierBalance = res.SupplierBalance;
+                SelectedSupplier.CurrentBalance = res.SupplierBalance;
             }
-
-
-            // Restore supplier balance.
-            decimal newBalance =
-                _supplierService
-                    .AdjustSupplierBalance(
-                        supplierId,
-                        total);
-
-
-            if (
-                SelectedSupplier != null &&
-                SelectedSupplier.Id == supplierId)
-            {
-                SupplierBalance =
-                    newBalance;
-
-                SelectedSupplier.CurrentBalance =
-                    newBalance;
-            }
-
 
             if (isCurrentlyLoaded)
             {
@@ -1363,18 +936,15 @@ namespace MyWPFCRUDApp.ViewModels
                 // Refresh ALL history because history is global.
                 try
                 {
-                    SupplierHistory =
-                        new ObservableCollection<MPurchaseReturnMaster>(
-                            _returnService.GetFilteredReturns());
+                    SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>(
+                        _returnService.GetFilteredReturns());
                 }
                 catch
                 {
-                    SupplierHistory =
-                        new ObservableCollection<MPurchaseReturnMaster>();
+                    SupplierHistory = new ObservableCollection<MPurchaseReturnMaster>();
                 }
 
-                OnPropertyChanged(
-                    nameof(ProjectedBalance));
+                OnPropertyChanged(nameof(ProjectedBalance));
             }
         }
     }

@@ -9,6 +9,7 @@ using System.Collections.ObjectModel;
 using System.Data;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using static MyWPFCRUDApp.Services.ProductService;
@@ -69,6 +70,11 @@ namespace MyWPFCRUDApp.ViewModels
         // RecomputeVisibleProducts(), never edited directly.
         private List<ProductDisplayModel> _allProducts = new();
 
+        // True while the grid is showing the full, unfiltered list. Lets
+        // RecomputeVisibleProducts() skip rebuilding thousands of grid rows when nothing
+        // would change (e.g. every Reset / "next barcode" refresh).
+        private bool _showingAllProducts;
+
         // The barcode auto-generated for the next new product. Restored into
         // BarcodeInput whenever the user clears the textbox entirely.
         private string _lastGeneratedBarcode = string.Empty;
@@ -90,7 +96,13 @@ namespace MyWPFCRUDApp.ViewModels
         public ObservableCollection<ProductDisplayModel> Products
         {
             get => _products;
-            set => SetProperty(ref _products, value);
+            set
+            {
+                // Any assignment invalidates the "showing everything" shortcut; the code that
+                // knows it just assigned the full list sets the flag again right afterwards.
+                if (SetProperty(ref _products, value))
+                    _showingAllProducts = false;
+            }
         }
 
         // ─── Multi-select tracking ─────────────────────────────────────────────
@@ -193,6 +205,11 @@ namespace MyWPFCRUDApp.ViewModels
                 query = query.Where(p => !string.IsNullOrEmpty(p.Barcode) &&
                                           p.Barcode.IndexOf(_barcodeInput, StringComparison.OrdinalIgnoreCase) >= 0);
 
+            // Nothing narrows the list and the grid already shows all of it: nothing to do.
+            bool showingAll = !_activeColumnFilter.HasValue && !isUserBarcodeSearch;
+            if (showingAll && _showingAllProducts && Products != null)
+                return;
+
             var result = query.ToList();
 
             // "Found nothing → show everything so a new barcode can be typed",
@@ -202,6 +219,7 @@ namespace MyWPFCRUDApp.ViewModels
                 result = _allProducts;
 
             Products = new ObservableCollection<ProductDisplayModel>(result);
+            _showingAllProducts = showingAll;
         }
 
         // Single place that knows how to pull each filterable field off a
@@ -218,7 +236,7 @@ namespace MyWPFCRUDApp.ViewModels
             "Size" => p.Size,
             "HSNCode" => p.HSNCode,
             "Rack" => p.Rack?.ToString(),
-            "OpeningStock" => p.OpeningStock?.ToString(),     // NEW
+            "OpeningStock" => p.OpeningStock?.ToString(),
             _ => null
         };
 
@@ -245,27 +263,27 @@ namespace MyWPFCRUDApp.ViewModels
         {
             var cols = new[]
             {
-        ("Barcode",         "Barcode"),
-        ("ProductCode",     "Product Code"),
-        ("ProductName",     "Product Name"),
-        ("CategoryName",    "Category"),
-        ("SubCategoryName", "SubCategory"),
-        ("Quantity",        "Quantity"),
+                ("Barcode",         "Barcode"),
+                ("ProductCode",     "Product Code"),
+                ("ProductName",     "Product Name"),
+                ("CategoryName",    "Category"),
+                ("SubCategoryName", "SubCategory"),
+                ("Quantity",        "Quantity"),
 
-        ("PurchasePrice",   "Purchase"),
-        ("RetailSalePrice", "Sale"),
-        ("MRP",             "MRP"),
-        ("CGST",            "CGST"),
-        ("SGST",            "SGST"),
-        ("IGST",            "IGST"),
-        ("UnitName",        "Unit"),
-        ("Size",            "Size"),
-        ("Colour",          "Colour"),
-        ("Rack",            "Rack"),
-        ("OpeningStock",    "Opening Stock"),     // NEW
-        ("HSNCode",         "HSN"),
-        ("DiscountPercentage","DiscountPercentage")
-    };
+                ("PurchasePrice",   "Purchase"),
+                ("RetailSalePrice", "Sale"),
+                ("MRP",             "MRP"),
+                ("CGST",            "CGST"),
+                ("SGST",            "SGST"),
+                ("IGST",            "IGST"),
+                ("UnitName",        "Unit"),
+                ("Size",            "Size"),
+                ("Colour",          "Colour"),
+                ("Rack",            "Rack"),
+                ("OpeningStock",    "Opening Stock"),
+                ("HSNCode",         "HSN"),
+                ("DiscountPercentage","DiscountPercentage")
+            };
 
             foreach (var (key, header) in cols)
                 ProductColumns.Add(new ProductColumnOption { Key = key, Header = header, IsVisible = true });
@@ -313,7 +331,7 @@ namespace MyWPFCRUDApp.ViewModels
                         Description = value.Description,
                         Godown = value.Godown,
                         Rack = value.Rack,
-                        OpeningStock = value.OpeningStock,     // NEW
+                        OpeningStock = value.OpeningStock,
                         Batch = value.Batch,
                         MfgDate = value.MfgDate,
                         ExpDate = value.ExpDate,
@@ -488,21 +506,83 @@ namespace MyWPFCRUDApp.ViewModels
             ProductResetCommand = new RelayCommand(_ => Reset());
 
             InitProductColumns();
-            LoadDropdownData();
-            LoadData();
-            GenerateNextBarcode();   // pre-fill barcode for the first new product
+
+            // Open the screen immediately; the dropdowns, product list and next barcode
+            // fill in as soon as the server answers (the UI thread is no longer blocked).
+            _ = InitializeDataAsync();
         }
 
-        // ─── LoadDropdownData ──────────────────────────────────────────────────
-        private void LoadDropdownData()
+        private bool _isLoading;
+        public bool IsLoading
         {
-            Categories = new ObservableCollection<MCategory>(_categoryService.GetCategory());
-            _allSubCategories = _subCategoryService.GetSubCategoryList();
-            Units = new ObservableCollection<MUnit>(_unitService.GetUnit());
+            get => _isLoading;
+            private set => SetProperty(ref _isLoading, value);
+        }
+
+        // The five server calls this screen needs are independent, so they all start at once.
+        // Runs on the UI thread between awaits, so it is safe to touch bound collections here.
+        private async Task InitializeDataAsync()
+        {
+            IsLoading = true;
+            try
+            {
+                var categoriesTask = Task.Run(() => _categoryService.GetCategory());
+                var subCategoriesTask = Task.Run(() => _subCategoryService.GetSubCategoryList());
+                var unitsTask = Task.Run(() => _unitService.GetUnit());
+                var productsTask = Task.Run(() => _productService.GetProductDisplay());
+                var barcodeTask = Task.Run(() => FetchLastAutoBarcode());
+
+                // Small lists first, so the form dropdowns work while the big list is still loading.
+                ApplyDropdownData(await categoriesTask, await subCategoriesTask, await unitsTask);
+                ApplyProducts(await productsTask);
+                GenerateNextBarcode(await barcodeTask);   // pre-fill barcode for the first new product
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Could not load products: " + ex.Message, "Error",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                IsLoading = false;
+            }
+        }
+
+        // ─── Dropdown data ─────────────────────────────────────────────────────
+        private void ApplyDropdownData(
+            IEnumerable<MCategory> categories,
+            List<MSubCategory> subCategories,
+            IEnumerable<MUnit> units)
+        {
+            Categories = new ObservableCollection<MCategory>(categories);
+            _allSubCategories = subCategories;
+            Units = new ObservableCollection<MUnit>(units);
         }
 
         // ─── LoadData ──────────────────────────────────────────────────────────
-        public void LoadData()
+        public void LoadData() => ApplyProducts(_productService.GetProductDisplay());
+
+        // Same as LoadData() but does not freeze the window while the list downloads.
+        // Prefer this from the view's Loaded event / refresh buttons.
+        public async Task LoadDataAsync()
+        {
+            IsLoading = true;
+            try { ApplyProducts(await _productService.GetProductDisplayAsync()); }
+            finally { IsLoading = false; }
+        }
+
+        // Reload the product list and the next barcode together (one round trip instead of two),
+        // then reset the form. Used after delete (a save now refreshes only the one row).
+        private void ReloadAndReset()
+        {
+            var productsTask = Task.Run(() => _productService.GetProductDisplay());
+            var barcodeTask = Task.Run(() => FetchLastAutoBarcode());
+
+            ApplyProducts(productsTask.GetAwaiter().GetResult());
+            Reset(barcodeTask.GetAwaiter().GetResult());
+        }
+
+        private void ApplyProducts(List<ProductDisplayModel> loaded)
         {
             if (_allProducts != null)
             {
@@ -510,7 +590,7 @@ namespace MyWPFCRUDApp.ViewModels
                     p.PropertyChanged -= Product_PropertyChanged;
             }
 
-            _allProducts = _productService.GetProductDisplay();
+            _allProducts = loaded;
 
             // A fresh load always shows everything — any filter that was
             // active before this reload no longer applies to the new data.
@@ -518,6 +598,7 @@ namespace MyWPFCRUDApp.ViewModels
             IsFilterActive = false;
 
             Products = new ObservableCollection<ProductDisplayModel>(_allProducts);
+            _showingAllProducts = true;
 
             foreach (var p in _allProducts)
                 p.PropertyChanged += Product_PropertyChanged;
@@ -526,6 +607,44 @@ namespace MyWPFCRUDApp.ViewModels
             OnPropertyChanged(nameof(SelectedCountText));
             OnPropertyChanged(nameof(MultiSelectBarVisibility));
         }
+
+        // Swaps ONE freshly-saved row into the existing lists instead of reloading
+        // the whole product list from the server.
+        private void ApplySavedProduct(ProductDisplayModel? fresh)
+        {
+            if (fresh == null) { LoadData(); return; }   // fallback: full reload
+
+            fresh.PropertyChanged += Product_PropertyChanged;
+
+            int i = _allProducts.FindIndex(x => x.Id == fresh.Id);
+            ProductDisplayModel? old = null;
+            if (i >= 0)
+            {
+                old = _allProducts[i];
+                old.PropertyChanged -= Product_PropertyChanged;
+                _allProducts[i] = fresh;
+            }
+            else
+            {
+                _allProducts.Add(fresh);
+            }
+
+            _checkedProducts = _allProducts.Where(x => x.IsSelected).ToList();
+            OnPropertyChanged(nameof(SelectedCountText));
+            OnPropertyChanged(nameof(MultiSelectBarVisibility));
+
+            int j = old != null && Products != null ? Products.IndexOf(old) : -1;
+            if (j >= 0)
+            {
+                Products[j] = fresh;              // in place: the grid updates just that row
+            }
+            else
+            {
+                _showingAllProducts = false;      // new row: rebuild the visible list
+                RecomputeVisibleProducts();
+            }
+        }
+
         // ─── Selection tracking — driven by each row's checkbox ────────────────
         private void Product_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
         {
@@ -538,11 +657,23 @@ namespace MyWPFCRUDApp.ViewModels
         }
 
 
-        private void GenerateNextBarcode()
+        // Server call only (safe to run on a background thread). Ok = false when the server
+        // couldn't be reached, in which case the barcode box is simply left blank.
+        private (bool Ok, string Last) FetchLastAutoBarcode()
         {
+            try { return (true, _productService.GetLastAutoBarcode()); }
+            catch { return (false, null); }
+        }
+
+        private void GenerateNextBarcode() => GenerateNextBarcode(FetchLastAutoBarcode());
+
+        private void GenerateNextBarcode((bool Ok, string Last) fetched)
+        {
+            if (!fetched.Ok) return;   // DB unavailable – leave blank
+
             try
             {
-                string lastBarcode = _productService.GetLastAutoBarcode();
+                string lastBarcode = fetched.Last;
                 string prefix = "GR";
                 long nextNumber = 1;
 
@@ -563,66 +694,122 @@ namespace MyWPFCRUDApp.ViewModels
             catch { /* DB unavailable – leave blank */ }
         }
 
-        // ─── Save ──────────────────────────────────────────────────────────────
-        private void Save()
+        // Puts the waiting "next barcode" back into the box and the form model,
+        // even when the box already shows the same text (the setter would skip that).
+        private void RestoreGeneratedBarcode()
         {
-            // A product must have a name — nothing is processed without one.
-            if (string.IsNullOrWhiteSpace(MProduct.ProductName))
+            if (string.IsNullOrWhiteSpace(_lastGeneratedBarcode)) return;
+
+            _barcodeInput = _lastGeneratedBarcode;
+            OnPropertyChanged(nameof(BarcodeInput));
+            MProduct.Barcode = _lastGeneratedBarcode;
+            RecomputeVisibleProducts();
+        }
+
+        // ─── Save ──────────────────────────────────────────────────────────────
+        // Runs the server calls off the UI thread, and refreshes only the saved row
+        // instead of reloading the whole product list.
+        private async void Save()
+        {
+            try
             {
-                MessageBox.Show("At least a product name is required to add a product.",
-                    "Name Required", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
+                // A product must have a name — nothing is processed without one.
+                if (string.IsNullOrWhiteSpace(MProduct.ProductName))
+                {
+                    MessageBox.Show("At least a product name is required to add a product.",
+                        "Name Required", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
 
-            if (string.IsNullOrWhiteSpace(MProduct.Barcode))
-                MProduct.Barcode = $"M{_productService.GetProductCount() + 1}";
+                var p = MProduct;
+                long qtyInput = QuantityInput;
+                var selected = SelectedProduct;   // null for a new product
 
-            // Never insert a second row for a barcode that already exists —
-            // if one is found, treat this Save as an update to that record.
-            if (MProduct.Id <= 0)
-            {
-                var existing = _productService.GetByBarcode(MProduct.Barcode);
-                if (existing != null)
-                    MProduct.Id = existing.Id;
-            }
+                if (string.IsNullOrWhiteSpace(p.Barcode))
+                    p.Barcode = $"M{await Task.Run(() => _productService.GetProductCount()) + 1}";
 
-            // Default Category/SubCategory/Unit to first available if not selected
-            if (MProduct.CategoryId <= 0)
-                MProduct.CategoryId = Categories.FirstOrDefault()?.Id ?? 1;
-            if (MProduct.SubCategoryId <= 0)
-                MProduct.SubCategoryId = _allSubCategories.FirstOrDefault()?.Id ?? 1;
-            if (MProduct.UnitId <= 0)
-                MProduct.UnitId = Units.FirstOrDefault()?.Id ?? 1;
+                // Default Category/SubCategory/Unit to first available if not selected
+                if (p.CategoryId <= 0)
+                    p.CategoryId = Categories.FirstOrDefault()?.Id ?? 1;
+                if (p.SubCategoryId <= 0)
+                    p.SubCategoryId = _allSubCategories.FirstOrDefault()?.Id ?? 1;
+                if (p.UnitId <= 0)
+                    p.UnitId = Units.FirstOrDefault()?.Id ?? 1;
 
-            // Opening stock already recorded for this product (0 for a new one).
-            // Only the CHANGE in opening stock is added to current stock, so
-            // re-saving an unchanged product never double-counts it.
-            double previousOpeningStock = MProduct.Id > 0
-                ? _productService.GetOpeningStockById(MProduct.Id)
-                : 0;
+                bool isNew = p.Id <= 0;
 
-            bool success = MProduct.Id <= 0
-                ? _productService.InsertProduct(MProduct)
-                : _productService.UpdateProduct(MProduct);
+                // Opening stock already recorded for this product (0 for a new one).
+                // Taken from the row already in memory — no server call needed.
+                double previousOpening = selected?.OpeningStock ?? 0;
 
-            if (success)
-            {
-                bool qtyOk = _productService.SetProductQuantity(MProduct.Barcode, QuantityInput);
+                // Never insert a second row for a barcode that already exists —
+                // if one is found, treat this Save as an update to that record.
+                // Only a NEW product needs this check.
+                if (isNew)
+                {
+                    var existing = await Task.Run(() => _productService.GetByBarcode(p.Barcode));
+                    if (existing != null)
+                    {
+                        p.Id = existing.Id;
+                        isNew = false;
+                        previousOpening = existing.OpeningStock ?? 0;
+                    }
+                }
+
+                // The API applies opening-stock changes to current stock itself (on Create and
+                // on Update), so AddQuantity must NOT be called for them — that double-counts.
+                long openingDelta = (long)Math.Round((p.OpeningStock ?? 0) - previousOpening);
+                bool qtyChanged = isNew
+                    ? qtyInput > 0
+                    : (selected == null || selected.Quantity != qtyInput);
+                string barcode = p.Barcode;
+
+                (bool ok, bool qtyOk, ProductDisplayModel? fresh) = await Task.Run<(bool, bool, ProductDisplayModel?)>(() =>
+                {
+                    bool saved = isNew ? _productService.InsertProduct(p) : _productService.UpdateProduct(p);
+                    if (!saved) return (false, true, null);
+
+                    bool q = true;
+                    if (qtyChanged)
+                    {
+                        q = isNew
+                            // new stock row already starts at the opening stock; add the typed quantity on top
+                            ? _productService.AddToProductQuantity(barcode, qtyInput)
+                            // typed quantity replaces stock; keep the opening-stock change on top of it
+                            : _productService.SetProductQuantity(barcode, qtyInput + openingDelta);
+                    }
+
+                    // ONE small call for the saved row instead of GetAll for every product.
+                    return (true, q, _productService.GetDisplayByBarcode(barcode));
+                });
+
+                if (!ok)
+                {
+                    MessageBox.Show("Failed to save. " + (_productService.LastError ?? "Barcode may already exist."));
+                    return;
+                }
+
                 if (!qtyOk)
                     MessageBox.Show("Product saved, but quantity update failed.", "Warning",
                         MessageBoxButton.OK, MessageBoxImage.Warning);
 
-                // Add the opening-stock change to the current stock.
-                long openingDelta = (long)Math.Round((MProduct.OpeningStock ?? 0) - previousOpeningStock);
-                if (openingDelta != 0 && !_productService.AddToProductQuantity(MProduct.Barcode, openingDelta))
-                    MessageBox.Show("Product saved, but adding opening stock to current stock failed.", "Warning",
-                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                ApplySavedProduct(fresh);
 
-                LoadData();
-                Reset();
+                // Reset the form; the next barcode is worked out locally (no server call).
+                bool usedGenerated = string.Equals(barcode, _lastGeneratedBarcode, StringComparison.OrdinalIgnoreCase);
+                ResetForm();
+                if (isNew && usedGenerated)
+                    GenerateNextBarcode((true, barcode));   // "GR7809" -> "GR7810"
+                else
+                    RestoreGeneratedBarcode();
             }
-            else MessageBox.Show("Failed to save. Barcode may already exist.");
+            catch (Exception ex)
+            {
+                MessageBox.Show("Save failed: " + ex.Message, "Error",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
+
         public ICommand UpdateQuantityCommand => new RelayCommand(p => UpdateQuantity(p as ProductDisplayModel));
 
         private void UpdateQuantity(ProductDisplayModel row)
@@ -671,8 +858,7 @@ namespace MyWPFCRUDApp.ViewModels
                 }
 
                 MessageBox.Show($"{deleted} product(s) deleted.");
-                LoadData();   // also clears _checkedProducts internally
-                Reset();
+                ReloadAndReset();   // also clears _checkedProducts internally
                 return;
             }
 
@@ -686,7 +872,7 @@ namespace MyWPFCRUDApp.ViewModels
             if (singleResult == MessageBoxResult.Yes)
             {
                 if (_productService.DeleteProduct(SelectedProduct.Id))
-                { LoadData(); Reset(); }
+                    ReloadAndReset();
             }
         }
 
@@ -711,8 +897,7 @@ namespace MyWPFCRUDApp.ViewModels
             _checkedProducts.Clear();
             OnPropertyChanged(nameof(SelectedCountText));
             OnPropertyChanged(nameof(MultiSelectBarVisibility));
-            LoadData();
-            Reset();
+            ReloadAndReset();
         }
 
         // ─── Clear Selection ───────────────────────────────────────────────────
@@ -724,7 +909,8 @@ namespace MyWPFCRUDApp.ViewModels
         }
 
         // ─── Reset ─────────────────────────────────────────────────────────────
-        private void Reset()
+        // Clears the form only — no server call.
+        private void ResetForm()
         {
             MProduct = new MProducts();
             SelectedProduct = null;
@@ -733,7 +919,18 @@ namespace MyWPFCRUDApp.ViewModels
             SelectedUnit = null;
             QuantityInput = 0;
             FilteredSubCategories = new ObservableCollection<MSubCategory>();
-            GenerateNextBarcode();
+        }
+
+        // prefetchedBarcode: pass the result of FetchLastAutoBarcode() when it was already fetched
+        // (ReloadAndReset does this); omit it to fetch the next barcode here.
+        private void Reset((bool Ok, string Last)? prefetchedBarcode = null)
+        {
+            ResetForm();
+
+            if (prefetchedBarcode.HasValue)
+                GenerateNextBarcode(prefetchedBarcode.Value);
+            else
+                GenerateNextBarcode();
         }
 
         // ─── Export to Excel ───────────────────────────────────────────────────
@@ -800,7 +997,7 @@ namespace MyWPFCRUDApp.ViewModels
                             "Size" => p.Size,
                             "Colour" => p.Colour,
                             "Rack" => p.Rack,                  // long? — null stays blank
-                            "OpeningStock" => p.OpeningStock,  // NEW — double? — null stays blank
+                            "OpeningStock" => p.OpeningStock,  // double? — null stays blank
                             "HSNCode" => p.HSNCode,
                             _ => null
                         };
@@ -895,7 +1092,7 @@ namespace MyWPFCRUDApp.ViewModels
                             else if (long.TryParse(rackText, out var rack))
                                 full.Rack = rack;
                             break;
-                        case "OpeningStock":                                   // NEW
+                        case "OpeningStock":
                             // OpeningStock is double? — empty clears it, numbers are
                             // parsed, anything non-numeric is ignored.
                             var osText = upd.Value?.ToString();
@@ -914,14 +1111,15 @@ namespace MyWPFCRUDApp.ViewModels
                 {
                     updatedCount++;
 
-                    // Quantity lives in ProductQuantity, not MProducts.
+                    // The API already applied any opening-stock change to current stock,
+                    // so AddQuantity is NOT called here (it would double-count).
+                    // Quantity lives in ProductQuantity, not MProducts. When the user sets
+                    // a quantity, keep the opening-stock change on top of it, as before.
                     if (quantityUpdate != null && long.TryParse(quantityUpdate.Value?.ToString(), out var qty))
-                        _productService.SetProductQuantity(full.Barcode, qty);
-
-                    // Any change in opening stock is added to current stock.
-                    long openingDelta = (long)Math.Round((full.OpeningStock ?? 0) - previousOpeningStock);
-                    if (openingDelta != 0)
-                        _productService.AddToProductQuantity(full.Barcode, openingDelta);
+                    {
+                        long openingDelta = (long)Math.Round((full.OpeningStock ?? 0) - previousOpeningStock);
+                        _productService.SetProductQuantity(full.Barcode, qty + openingDelta);
+                    }
                 }
             }
 
@@ -966,7 +1164,7 @@ namespace MyWPFCRUDApp.ViewModels
                         prop.PropertyType == typeof(DateTime?) ||
                         prop.PropertyType == typeof(long) ||
                         prop.PropertyType == typeof(long?) ||
-                        prop.PropertyType == typeof(double?))      // NEW: OpeningStock is double?
+                        prop.PropertyType == typeof(double?))      // OpeningStock is double?
                     {
                         if (prop.Name == "Id" || prop.Name.Contains("Date") || prop.Name.Contains("By")) continue;
 
@@ -1052,15 +1250,11 @@ namespace MyWPFCRUDApp.ViewModels
                     {
                         successCount++;
 
-                        // Quantity isn't persisted by InsertProduct itself,
-                        // so push it through the same path the manual Save() uses.
+                        // The API creates the stock row starting at the product's opening
+                        // stock, so only the sheet's quantity is added on top. No separate
+                        // opening-stock call (that would double-count it).
                         if (p.Quantity > 0)
-                            _productService.SetProductQuantity(p.Barcode, (long)p.Quantity);
-
-                        // Opening stock from the sheet is added on top of current stock.
-                        long openingQty = (long)Math.Round(p.OpeningStock ?? 0);
-                        if (openingQty != 0)
-                            _productService.AddToProductQuantity(p.Barcode, openingQty);
+                            _productService.AddToProductQuantity(p.Barcode, (long)p.Quantity);
                     }
                 }
             }

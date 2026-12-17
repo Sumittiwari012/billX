@@ -85,7 +85,21 @@ namespace MyWPFCRUDApp.ViewModels
             get => _isHistoryOpen;
             set => SetProperty(ref _isHistoryOpen, value);
         }
-        public ObservableCollection<MProducts> Products { get; set; }
+        // The full product list is the heaviest call on this screen, and it is only needed once the
+        // user scans / imports / opens Bulk Edit. It is fetched in the background when the screen
+        // opens; the first real use waits for it only if it hasn't arrived yet.
+        private ObservableCollection<MProducts> _products;
+        private System.Threading.Tasks.Task<ObservableCollection<MProducts>> _productsTask;
+        public ObservableCollection<MProducts> Products
+        {
+            get
+            {
+                if (_products == null && _productsTask != null)
+                    _products = _productsTask.GetAwaiter().GetResult();
+                return _products ??= new ObservableCollection<MProducts>();
+            }
+            set => _products = value;
+        }
 
         // Godown this purchase's stock is posted into.
         public ObservableCollection<Godown> Godowns { get; set; } = new();
@@ -1151,7 +1165,8 @@ namespace MyWPFCRUDApp.ViewModels
         {
             try
             {
-                var records = _purchaseService.GetFilteredPurchases();
+                // Only this supplier's invoices (it used to download every invoice of every supplier).
+                var records = _purchaseService.GetFilteredPurchases(SelectedSupplier?.Id);
                 SupplierHistory = new ObservableCollection<MPurchaseMaster>(
                     records.OrderByDescending(r => r.PurchaseDate));
             }
@@ -1190,15 +1205,61 @@ namespace MyWPFCRUDApp.ViewModels
             // Save succeeds) counts as the "difference" to apply.
             _originalInvoiceTotal = 0m;
 
+            // ── Start every independent server call at the same time ────────────────
+            // They used to run one after another on the UI thread (total = sum of all of
+            // them). Now they overlap, so opening / resetting the screen takes about as
+            // long as the slowest single call.
+            var countTask = System.Threading.Tasks.Task.Run<long?>(() =>
+            {
+                try { return _purchaseService.GetPurchaseCount(); }
+                catch { return null; }
+            });
+
+            var godownTask = System.Threading.Tasks.Task.Run<System.Collections.Generic.List<Godown>>(async () =>
+            {
+                try
+                {
+                    var list = await GodownService.GetAllAsync(activeOnly: true);
+                    return list.Where(g => g.IsActive).ToList();
+                }
+                catch { return null; }
+            });
+
+            var supplierTask = System.Threading.Tasks.Task.Run(() => _supplierService.GetAllSuppliers());
+
+            var companyTask = System.Threading.Tasks.Task.Run(() =>
+            {
+                try { return new CompanyService().GetCompanyInfo().FirstOrDefault()?.GSTNumber ?? string.Empty; }
+                catch { return string.Empty; }
+            });
+
+            var taxTask = System.Threading.Tasks.Task.Run(() =>
+            {
+                try { return _taxService.GetTaxCategory(); }
+                catch { return null; }
+            });
+
+            // Product list: background only, nobody waits for it here. Reloaded on every
+            // reset so products created by the last saved invoice are included.
+            _products = null;
+            _productsTask = System.Threading.Tasks.Task.Run(() =>
+            {
+                try { return new ObservableCollection<MProducts>(_productService.GetProducts()); }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[PurchaseViewModel] Product list load failed: {ex.Message}");
+                    return new ObservableCollection<MProducts>();
+                }
+            });
+
             string nextInvoice = "";
             string nextVendorInvoice = "";          // ← NEW
-            try
+            long? purchaseCount = countTask.GetAwaiter().GetResult();
+            if (purchaseCount.HasValue)
             {
-                long count = _purchaseService.GetPurchaseCount();
-                nextInvoice = $"MS{count + 1}";   // ← CHANGED (was just count+1)
-                nextVendorInvoice = $"M{count + 1}";    // ← NEW
+                nextInvoice = $"MS{purchaseCount.Value + 1}";   // ← CHANGED (was just count+1)
+                nextVendorInvoice = $"M{purchaseCount.Value + 1}";    // ← NEW
             }
-            catch { }
 
             PurchaseMaster = new MPurchaseMaster
             {
@@ -1216,29 +1277,29 @@ namespace MyWPFCRUDApp.ViewModels
             NewItem = new MPurchaseDetail();
             PurchaseItems = new ObservableCollection<MPurchaseDetail>();
 
-            try
+            var godownList = godownTask.GetAwaiter().GetResult();
+            if (godownList != null)
             {
-                Godowns = new ObservableCollection<Godown>(GodownService.GetAll().Where(g => g.IsActive));
+                Godowns = new ObservableCollection<Godown>(godownList);
                 SelectedGodown = Godowns.FirstOrDefault();
             }
-            catch { Godowns = new ObservableCollection<Godown>(); SelectedGodown = null; }
+            else
+            {
+                Godowns = new ObservableCollection<Godown>();
+                SelectedGodown = null;
+            }
             OnPropertyChanged(nameof(Godowns));
 
-            Suppliers = new ObservableCollection<MSupplier>(_supplierService.GetAllSuppliers());
-            Products = new ObservableCollection<MProducts>(_productService.GetProducts());
+            Suppliers = new ObservableCollection<MSupplier>(supplierTask.GetAwaiter().GetResult());
+
+            _myGSTNumber = companyTask.GetAwaiter().GetResult();
 
             try
             {
-                var companyService = new CompanyService();
-                var companies = companyService.GetCompanyInfo();
-                _myGSTNumber = companies.FirstOrDefault()?.GSTNumber ?? string.Empty;
-            }
-            catch { _myGSTNumber = string.Empty; }
+                var taxList = taxTask.GetAwaiter().GetResult();
+                if (taxList == null) throw new InvalidOperationException("Tax categories could not be loaded.");
 
-            try
-            {
-                TaxCategories = new ObservableCollection<MTaxCategory>(
-                    _taxService.GetTaxCategory());
+                TaxCategories = new ObservableCollection<MTaxCategory>(taxList);
 
                 SelectedTaxCategory =
                     TaxContext.SelectedTax ??
@@ -1391,55 +1452,13 @@ namespace MyWPFCRUDApp.ViewModels
                     item.ProductId = match.Id;
             }
 
-            var cats = new CategoryService().GetCategory();
-            var subs = new SubCategoryService().GetSubCategoryList();
-            var units = new UnitService().GetUnit();
-            long defaultCatId = cats.Any() ? cats.First().Id : 1;
-            long defaultSubId = subs.Any() ? subs.First().Id : 1;
-            long defaultUnitId = units.Any() ? units.First().Id : 1;
-
+            // Lines that are still ProductId == 0 (typed / Quick Add / Scan Bill / Excel) are NOT
+            // created here any more. The Purchase API's Create/Update already finds the product by
+            // barcode or creates it (name, barcode, prices, HSN, size, colour, tax) inside the same
+            // server-side transaction as the invoice. Doing it here as well cost about three server
+            // calls per new item (lookup, insert, lookup again) plus three master-list downloads
+            // on every save, and an item failing in the middle left the invoice half done.
             int newProductsCreated = 0;
-
-            foreach (var item in PurchaseItems)
-            {
-                if (item.ProductId > 0) continue;
-
-                var existing = _productService.GetByBarcode(item.Barcode);
-                if (existing != null) { item.ProductId = existing.Id; continue; }
-
-                var newProduct = new MProducts
-                {
-                    ProductName = item.ProductName,
-                    Barcode = item.Barcode,
-                    CategoryId = defaultCatId,
-                    SubCategoryId = defaultSubId,
-                    UnitId = defaultUnitId,
-                    PurchasePrice = item.PurchasePrice,
-                    WholesalePrice = item.WholesalePrice,
-                    RetailSalePrice = item.Retail,
-                    MRP = item.MRP,
-                    HSNCode = item.HSNCode,
-                    Size = item.Size,
-                    Colour = item.Colour,
-                    DiscountPercentage = 0,
-                    CGST = (double)item.CGST,
-                    SGST = (double)item.SGST,
-                    IGST = (double)item.IGST,
-                    CESS = 0,
-                };
-
-                if (_productService.InsertProduct(newProduct))
-                {
-                    var inserted = _productService.GetByBarcode(item.Barcode);
-                    if (inserted != null) { item.ProductId = inserted.Id; newProductsCreated++; }
-                }
-                else
-                {
-                    MessageBox.Show($"Failed to save product '{item.ProductName}'.",
-                        "Product Save Failed", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
-            }
 
             // NEW — make sure PurchaseMaster.TotalAmount reflects every edit
             // made in this session (including any new products just created

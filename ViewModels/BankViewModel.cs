@@ -1,7 +1,9 @@
 ﻿using MyWPFCRUDApp.Helpers;
 using MyWPFCRUDApp.Models;
 using MyWPFCRUDApp.Services;
+using System;
 using System.Collections.ObjectModel;
+using System.Threading.Tasks;
 using System.Windows.Input;
 
 namespace MyWPFCRUDApp.ViewModels
@@ -39,10 +41,18 @@ namespace MyWPFCRUDApp.ViewModels
             set => SetProperty(ref _mBankAccount, value);
         }
 
-        public void LoadData()
+        public async Task LoadDataAsync()
         {
-            BankAccounts = new ObservableCollection<MBankAccountMaster>(
-                _bankService.GetAccountNumber());
+            try
+            {
+                BankAccounts = new ObservableCollection<MBankAccountMaster>(
+                    await _bankService.GetAccountNumberAsync());
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Could not load bank accounts.\n{ex.Message}",
+                    "Error", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+            }
         }
 
         private void Reset()
@@ -51,7 +61,7 @@ namespace MyWPFCRUDApp.ViewModels
             SelectedAccount = null;
         }
 
-        private void Save()
+        private async Task SaveAsync()
         {
             if (string.IsNullOrWhiteSpace(MBankAccount.AccountNumber))
             {
@@ -59,20 +69,34 @@ namespace MyWPFCRUDApp.ViewModels
                 return;
             }
 
-            bool success;
-            if (MBankAccount.Id <= 0)
-                success = _bankService.InsertAccountNumber(MBankAccount);
-            else
-                success = _bankService.UpdateUnit(MBankAccount);
-
-            if (success)
+            try
             {
-                LoadData();
-                Reset();
+                bool success;
+                if (MBankAccount.Id <= 0)
+                    success = await _bankService.InsertAccountNumberAsync(MBankAccount);
+                else
+                    success = await _bankService.UpdateUnitAsync(MBankAccount);
+
+                if (success)
+                {
+                    await LoadDataAsync();
+                    Reset();
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show(
+                        "Failed to save. The account number may already exist.",
+                        "Error", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Could not reach the server.\n{ex.Message}",
+                    "Error", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
             }
         }
 
-        private void Delete()
+        private async Task DeleteAsync()
         {
             if (SelectedAccount == null) return;
 
@@ -81,13 +105,20 @@ namespace MyWPFCRUDApp.ViewModels
                 "Confirm Delete",
                 System.Windows.MessageBoxButton.YesNo);
 
-            if (result == System.Windows.MessageBoxResult.Yes)
+            if (result != System.Windows.MessageBoxResult.Yes) return;
+
+            try
             {
-                if (_bankService.DeleteUnit(SelectedAccount.Id))
+                if (await _bankService.DeleteUnitAsync(SelectedAccount.Id))
                 {
-                    LoadData();
+                    await LoadDataAsync();
                     Reset();
                 }
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Could not reach the server.\n{ex.Message}",
+                    "Error", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
             }
         }
 
@@ -96,11 +127,11 @@ namespace MyWPFCRUDApp.ViewModels
             MBankAccount = new MBankAccountMaster();
             _bankService = new BankAccountService();
 
-            BankSaveCommand = new RelayCommand(_ => Save());
-            BankDeleteCommand = new RelayCommand(_ => Delete(), _ => SelectedAccount != null);
+            BankSaveCommand = new RelayCommand(async _ => await SaveAsync());
+            BankDeleteCommand = new RelayCommand(async _ => await DeleteAsync(), _ => SelectedAccount != null);
             BankResetCommand = new RelayCommand(_ => Reset());
 
-            LoadData();
+            _ = LoadDataAsync();
         }
     }
 }

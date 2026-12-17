@@ -4,6 +4,7 @@ using MyWPFCRUDApp.Services;
 using System;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -115,27 +116,42 @@ namespace MyWPFCRUDApp.ViewModels
             _supplier = supplier;
             _master = master;
 
-            RecordPaymentCommand = new RelayCommand(_ => RecordPayment(), _ => CanRecordPayment());
+            RecordPaymentCommand = new RelayCommand(async _ => await RecordPaymentAsync(), _ => CanRecordPayment());
 
-            LoadDropdowns();
-            LoadPaymentHistory();
-
-            AmountPaid = Math.Max(0, InvoiceTotal - _totalAlreadyPaid);
+            _ = InitializeAsync();
         }
 
         // ── Private methods ───────────────────────────────────────────────────
-        private void LoadDropdowns()
+        private async Task InitializeAsync()
+        {
+            try
+            {
+                await LoadDropdownsAsync();
+                await LoadPaymentHistoryAsync();
+
+                // Needs _totalAlreadyPaid, so it must run after the history has loaded
+                AmountPaid = Math.Max(0, InvoiceTotal - _totalAlreadyPaid);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Could not load payment data.\n{ex.Message}",
+                    "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private async Task LoadDropdownsAsync()
         {
             PaymentMethods = new ObservableCollection<MPaymentMethod>(_pmService.GetAll());
             SelectedPaymentMethod = PaymentMethods.FirstOrDefault();
 
-            BankAccounts = new ObservableCollection<MBankAccountMaster>(_bankService.GetAccountNumber());
+            BankAccounts = new ObservableCollection<MBankAccountMaster>(
+                await _bankService.GetAccountNumberAsync());
             SelectedBankAccount = BankAccounts.FirstOrDefault();
         }
 
-        private void LoadPaymentHistory()
+        private async Task LoadPaymentHistoryAsync()
         {
-            var records = _paymentService.GetByInvoice(_master.InvoiceNumber);
+            var records = await _paymentService.GetByInvoiceAsync(_master.InvoiceNumber);
 
             PaymentHistory = new ObservableCollection<PaymentHistoryRow>(
                 records.Select(r => new PaymentHistoryRow
@@ -160,7 +176,7 @@ namespace MyWPFCRUDApp.ViewModels
             return true;
         }
 
-        private void RecordPayment()
+        private async Task RecordPaymentAsync()
         {
             if (AmountPaid <= 0)
             {
@@ -187,21 +203,29 @@ namespace MyWPFCRUDApp.ViewModels
                 AmountPaid = AmountPaid
             };
 
-            if (!_paymentService.InsertPayment(payment))
+            try
             {
-                System.Windows.MessageBox.Show("Failed to record payment.",
-                    "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
+                if (!await _paymentService.InsertPaymentAsync(payment))
+                {
+                    System.Windows.MessageBox.Show("Failed to record payment.",
+                        "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    return;
+                }
+
+                // Recalculate supplier balance from scratch
+                _supplierService.RecalculateAndUpdateSupplierBalance(_supplier.Id);
+
+                System.Windows.MessageBox.Show($"✔ Payment of ₹{AmountPaid:N2} recorded successfully.",
+                    "Payment Recorded", MessageBoxButton.OK, MessageBoxImage.Information);
+
+                await LoadPaymentHistoryAsync();
+                AmountPaid = 0;
             }
-
-            // Recalculate supplier balance from scratch
-            _supplierService.RecalculateAndUpdateSupplierBalance(_supplier.Id);
-
-            System.Windows.MessageBox.Show($"✔ Payment of ₹{AmountPaid:N2} recorded successfully.",
-                "Payment Recorded", MessageBoxButton.OK, MessageBoxImage.Information);
-
-            LoadPaymentHistory();
-            AmountPaid = 0;
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Could not reach the server.\n{ex.Message}",
+                    "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
     }
 

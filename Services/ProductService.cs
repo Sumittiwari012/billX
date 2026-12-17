@@ -1,24 +1,193 @@
-using MySql.Data.MySqlClient;
 using MyWPFCRUDApp.Models;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
+using System.Threading.Tasks;
+
 namespace MyWPFCRUDApp.Services
 {
+    /// <summary>
+    /// Product data access. Everything now goes through the backend Product API
+    /// (api/Product/...), no direct database access.
+    /// The public methods keep the same names and signatures as before.
+    ///
+    /// Speed-ups for the product list:
+    ///   • Responses are requested compressed (gzip / deflate / brotli). The server must have
+    ///     response compression switched on for this to help.
+    ///   • GetProductDisplayAsync() loads off the UI thread.
+    ///   • GetCachedProductDisplay() returns the last loaded list instantly, so the screen can
+    ///     show something at once and then replace it with GetProductDisplayAsync().
+    ///   • ProductService.WarmUp() wakes the server in the background (call it at app start).
+    /// </summary>
     public class ProductService
     {
-        private string Con => DatabaseHelper.ConnectionString;
+        // ── API settings ────────────────────────────────────────────────────────
+        // TODO: use the same base address your CategoryService / SubCategoryService use.
+        private const string ApiBaseUrl = "https://gripstyleapi.runasp.net/";
 
-        // Captures the exception message from the most recent InsertProduct /
-        // UpdateProduct / DeleteProduct call that returned false, so callers
-        // can show the *real* database error instead of a generic message.
+        private static readonly HttpClient Http = new(new SocketsHttpHandler
+        {
+            // Ask for compressed responses and unpack them automatically.
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+            // Keep connections alive but re-resolve DNS now and then.
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        })
+        {
+            BaseAddress = new Uri(ApiBaseUrl),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions JsonOpts = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        // Written to createdBy / modifiedBy by the API. Set it to the logged-in user if you have one.
+        public string UserName { get; set; } = "ADMIN";
+
+        // Message from the most recent call that failed (InsertProduct / UpdateProduct /
+        // DeleteProduct / SavePurchaseBatchOrder / GetProductDisplay ...), so callers can show
+        // the real reason (for example "Barcode 'X' already exists.") instead of a generic one.
         public string? LastError { get; private set; }
+
+        // EVERYTHING known about the most recent failed call, ready to show in a dialog or paste into a
+        // bug report: request line, HTTP status, the message, all validation errors, the raw server
+        // response and the request body that was sent. Null when the last call succeeded.
+        public string? LastErrorDetails { get; private set; }
+
+        private void ClearError()
+        {
+            LastError = null;
+            LastErrorDetails = null;
+        }
+
+        private void SetError(ApiResult r)
+        {
+            LastError = r.Error;
+            LastErrorDetails = r.Details ?? r.Error;
+            Debug.WriteLine("[ProductService] FAILED" + Environment.NewLine + LastErrorDetails);
+        }
+
+        private static string Truncate(string? text, int max) =>
+            string.IsNullOrEmpty(text) ? "" : (text.Length <= max ? text : text.Substring(0, max) + " ... [truncated]");
+
+        // While you are tracking down save problems: when true, any failed WRITE (insert / update /
+        // delete / discount / stock change) pops up a dialog with LastErrorDetails, no matter what
+        // the calling screen does with the result. Set to false once the screens show LastError
+        // themselves. (Press Ctrl+C on the dialog to copy its text.)
+        public static bool ShowErrorDialogOnFailure { get; set; } = true;
+
+        private void ShowFailureDialog()
+        {
+            if (!ShowErrorDialogOnFailure || string.IsNullOrEmpty(LastErrorDetails)) return;
+
+            try
+            {
+                var app = System.Windows.Application.Current;
+                if (app == null) return;
+
+                var text = LastErrorDetails!;
+                void Show() => System.Windows.MessageBox.Show(
+                    text, "Product API error", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+
+                if (app.Dispatcher.CheckAccess()) Show();
+                else app.Dispatcher.Invoke(Show);
+            }
+            catch { /* never let diagnostics break the app */ }
+        }
+
+        private static string BuildDetails(
+            HttpMethod method, string url, object? body, HttpStatusCode? status,
+            string? responseBody, string? message, Exception? ex = null)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"Request : {method} {url}");
+            sb.AppendLine(status.HasValue ? $"Status  : {(int)status.Value} {status.Value}" : "Status  : no response from the server");
+
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                sb.AppendLine("Message :");
+                sb.AppendLine(message);
+            }
+
+            if (ex != null)
+            {
+                sb.AppendLine("Exception chain:");
+                for (var e = ex; e != null; e = e.InnerException)
+                    sb.AppendLine($"  {e.GetType().Name}: {e.Message}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(responseBody))
+            {
+                sb.AppendLine("Server response:");
+                sb.AppendLine(Truncate(responseBody, 4000));
+            }
+
+            if (body != null)
+            {
+                string sent;
+                try { sent = JsonSerializer.Serialize(body); } catch { sent = "(could not serialize)"; }
+                sb.AppendLine("Request body:");
+                sb.AppendLine(Truncate(sent, 4000));
+            }
+
+            return sb.ToString().TrimEnd();
+        }
+
+        // ═════════════════════════ CACHE / WARM-UP ═════════════════════════
+
+        // Last successfully loaded product list (shared by every ProductService instance).
+        private static readonly object CacheLock = new();
+        private static List<ProductApiDto>? _cachedProducts;
+        private static DateTime _cachedAtUtc;
+
+        /// <summary>When the cached list was loaded (UTC), or null if there is none.</summary>
+        public static DateTime? CachedAtUtc
+        {
+            get { lock (CacheLock) return _cachedProducts == null ? null : _cachedAtUtc; }
+        }
+
+        /// <summary>Throws the cached list away, so the next load always goes to the server.</summary>
+        public static void InvalidateProductCache()
+        {
+            lock (CacheLock) _cachedProducts = null;
+        }
+
+        private static void StoreCache(List<ProductApiDto> products)
+        {
+            lock (CacheLock)
+            {
+                _cachedProducts = products;
+                _cachedAtUtc = DateTime.UtcNow;
+            }
+        }
+
+        /// <summary>
+        /// Fire-and-forget request that wakes a sleeping host and opens the connection, so the
+        /// first real call (for example opening the Products screen) is not the slow one.
+        /// Call once at app start. Never throws.
+        /// </summary>
+        public static void WarmUp()
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var resp = await Http.GetAsync("api/Product/Count").ConfigureAwait(false);
+                }
+                catch { /* warm-up only: ignore */ }
+            });
+        }
+
+        // ═════════════════════════ DISPLAY MODELS ═════════════════════════
 
         public class ProductDisplayModel : INotifyPropertyChanged
         {
@@ -108,7 +277,7 @@ namespace MyWPFCRUDApp.Services
             // Inventory
             public string? Godown { get; set; }
             public long? Rack { get; set; }
-            public double? OpeningStock { get; set; }          // NEW
+            public double? OpeningStock { get; set; }
             public string? Batch { get; set; }
             public DateTime? MfgDate { get; set; }
             public DateTime? ExpDate { get; set; }
@@ -139,21 +308,6 @@ namespace MyWPFCRUDApp.Services
                 => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
         }
 
-        // ─── GET PRODUCT COUNT ─────────────────────────────────────────────────
-        /// <summary>
-        /// Returns the total number of products in the database.
-        /// Used to generate the next barcode in the format M{count+1}.
-        /// </summary>
-        public long GetProductCount()
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            using var cmd = new MySqlCommand("SELECT COUNT(*) FROM MProducts", conn);
-            return Convert.ToInt64(cmd.ExecuteScalar());
-        }
-
-        // ─── INSERT ────────────────────────────────────────────────────────────
-
         // Wraps a PurchaseBatch entry for display in the UI. Kept separate from
         // PurchaseBatch itself so display-only properties never get re-serialized
         // back into the ProductQuantity.PurchaseQuantity JSON.
@@ -182,19 +336,271 @@ namespace MyWPFCRUDApp.Services
             }
         }
 
-        // Parses ProductQuantity.PurchaseQuantity — a JSON array serialized by
-        // PurchaseBatchHelper.AddPurchase — into display-ready rows. Tolerant of
-        // null/empty/malformed JSON so a bad or legacy row never breaks the grid.
-        private static List<PurchaseBatchDisplay> ParsePurchaseBatches(string? json)
+        // ═════════════════════════ API MODELS (private) ═════════════════════════
+
+        // Shape returned by api/Product/GetAll, Get, GetByBarcode, GetByProductCode.
+        // Names match the API's camelCase JSON (matching ignores case).
+        private class ProductApiDto
         {
-            if (string.IsNullOrWhiteSpace(json)) return new List<PurchaseBatchDisplay>();
+            public long Id { get; set; }
+            public string? ProductCode { get; set; }
+            public string ProductName { get; set; } = "";
+            public string Barcode { get; set; } = "";
+
+            public long CategoryId { get; set; }
+            public string? CategoryName { get; set; }
+            public long SubCategoryId { get; set; }
+            public string? SubCategoryName { get; set; }
+            public long UnitId { get; set; }
+            public string? UnitName { get; set; }
+
+            public string? HSNCode { get; set; }
+            public string? PartGroup { get; set; }
+            public string? Description { get; set; }
+
+            public decimal PurchasePrice { get; set; }
+            public decimal RetailSalePrice { get; set; }
+            public decimal WholesalePrice { get; set; }
+            public decimal MRP { get; set; }
+            public double DiscountPercentage { get; set; }
+            public double CGST { get; set; }
+            public double SGST { get; set; }
+            public double IGST { get; set; }
+            public double CESS { get; set; }
+
+            public string? Godown { get; set; }
+            public long? Rack { get; set; }
+            public double? OpeningStock { get; set; }
+            public string? Batch { get; set; }
+            public DateTime? MfgDate { get; set; }
+            public DateTime? ExpDate { get; set; }
+
+            public string? Size { get; set; }
+            public string? Colour { get; set; }
+            public string? IMEI1 { get; set; }
+            public string? IMEI2 { get; set; }
+
+            // Stock (from ProductQuantity)
+            public long Quantity { get; set; }
+            public JsonElement PurchaseBatches { get; set; }
+
+            public string? CreatedBy { get; set; }
+            public DateTime? CreatedDate { get; set; }
+            public string? ModifiedBy { get; set; }
+            public DateTime? ModifiedDate { get; set; }
+        }
+
+        private class ProductListResponse
+        {
+            public List<ProductApiDto> Products { get; set; } = new();
+        }
+
+        // Body for api/Product/Create and api/Product/Update/{id}
+        private class ProductApiRequest
+        {
+            public string? ProductCode { get; set; }
+            public string? ProductName { get; set; }
+            public long CategoryId { get; set; }
+            public long SubCategoryId { get; set; }
+            public string? HSNCode { get; set; }
+            public string? PartGroup { get; set; }
+            public string? Description { get; set; }
+            public decimal RetailSalePrice { get; set; }
+            public decimal WholesalePrice { get; set; }
+            public double DiscountPercentage { get; set; }
+            public double CGST { get; set; }
+            public double SGST { get; set; }
+            public double IGST { get; set; }
+            public double CESS { get; set; }
+            public decimal MRP { get; set; }
+            public string? Size { get; set; }
+            public string? Colour { get; set; }
+            public string? Barcode { get; set; }
+            public long UnitId { get; set; }
+            public decimal PurchasePrice { get; set; }
+            public string? Godown { get; set; }
+            public long? Rack { get; set; }
+            public string? Batch { get; set; }
+            public DateTime? MfgDate { get; set; }
+            public DateTime? ExpDate { get; set; }
+            public string? IMEI1 { get; set; }
+            public string? IMEI2 { get; set; }
+            public double? OpeningStock { get; set; }
+            public string? UserName { get; set; }
+        }
+
+        // ═════════════════════════ HTTP HELPERS ═════════════════════════
+
+        private sealed record ApiResult(bool Ok, HttpStatusCode Status, string Body, string? Error, string? Details = null);
+
+        // Synchronous wrapper (the rest of the app calls these methods synchronously).
+        // Task.Run keeps it safe on the UI thread.
+        private ApiResult Call(HttpMethod method, string url, object? body = null)
+        {
+            try
+            {
+                return Task.Run(async () =>
+                {
+                    using var req = new HttpRequestMessage(method, url);
+                    if (body != null)
+                        req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+                    using var resp = await Http.SendAsync(req).ConfigureAwait(false);
+                    var text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                    if (resp.IsSuccessStatusCode)
+                        return new ApiResult(true, resp.StatusCode, text, null);
+
+                    var message = ExtractMessage(text, resp.StatusCode);
+                    return new ApiResult(false, resp.StatusCode, text, message,
+                        BuildDetails(method, url, body, resp.StatusCode, text, message));
+                }).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                var message = $"Could not reach the server: {ex.Message}";
+                return new ApiResult(false, 0, "", message,
+                    BuildDetails(method, url, body, null, null, message, ex));
+            }
+        }
+
+        // Pulls everything useful out of an error response: the "message" (or title / detail / error),
+        // then EVERY validation error as "Field: text", one per line. Falls back to a short plain-text
+        // body, then to the HTTP status.
+        private static string ExtractMessage(string body, HttpStatusCode status)
+        {
+            var lines = new List<string>();
 
             try
             {
-                var batches = JsonSerializer.Deserialize<List<PurchaseBatch>>(json);
-                if (batches == null) return new List<PurchaseBatchDisplay>();
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
 
-                return batches.Select(b => new PurchaseBatchDisplay
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var name in new[] { "message", "title", "detail", "error" })
+                    {
+                        if (root.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String)
+                        {
+                            var text = p.GetString();
+                            if (!string.IsNullOrWhiteSpace(text) && !lines.Contains(text))
+                                lines.Add(text);
+                        }
+                    }
+
+                    if (root.TryGetProperty("errors", out var errs))
+                    {
+                        if (errs.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (var prop in errs.EnumerateObject())
+                            {
+                                if (prop.Value.ValueKind == JsonValueKind.Array)
+                                    foreach (var item in prop.Value.EnumerateArray())
+                                        lines.Add($"{prop.Name}: {item}");
+                                else
+                                    lines.Add($"{prop.Name}: {prop.Value}");
+                            }
+                        }
+                        else if (errs.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var item in errs.EnumerateArray())
+                                lines.Add(item.ToString());
+                        }
+                    }
+                }
+                else if (root.ValueKind == JsonValueKind.String)
+                {
+                    lines.Add(root.GetString()!);
+                }
+            }
+            catch { /* not JSON */ }
+
+            if (lines.Count > 0)
+                return string.Join(Environment.NewLine, lines);
+
+            if (!string.IsNullOrWhiteSpace(body) && body.Length <= 1000 && !body.TrimStart().StartsWith("<"))
+                return body.Trim();
+
+            return $"Request failed ({(int)status} {status}).";
+        }
+
+        private static T? Deserialize<T>(string json)
+        {
+            try { return JsonSerializer.Deserialize<T>(json, JsonOpts); }
+            catch { return default; }
+        }
+
+        private static bool TryGetLong(string json, string property, out long value)
+        {
+            value = 0;
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty(property, out var p) &&
+                    p.ValueKind == JsonValueKind.Number)
+                    return p.TryGetInt64(out value);
+            }
+            catch { }
+            return false;
+        }
+
+        private static string? GetString(string json, string property)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty(property, out var p) &&
+                    p.ValueKind == JsonValueKind.String)
+                    return p.GetString();
+            }
+            catch { }
+            return null;
+        }
+
+        // For write calls: clears / sets LastError and returns success.
+        // A successful write may change what the list shows, so the cached list is dropped.
+        private bool Write(HttpMethod method, string url, object? body = null)
+        {
+            ClearError();
+            var r = Call(method, url, body);
+
+            if (r.Ok) InvalidateProductCache();
+            else
+            {
+                SetError(r);
+                ShowFailureDialog();
+            }
+
+            return r.Ok;
+        }
+
+        // For read calls that must not silently fail: throws on anything except success / 404.
+        private ApiResult ReadOrThrow(string url, bool allowNotFound = false)
+        {
+            ClearError();
+            var r = Call(HttpMethod.Get, url);
+
+            if (r.Ok || (allowNotFound && r.Status == HttpStatusCode.NotFound))
+                return r;
+
+            SetError(r);
+            throw new InvalidOperationException(r.Error);
+        }
+
+        // ═════════════════════════ MAPPING ═════════════════════════
+
+        private static List<PurchaseBatchDisplay> ParsePurchaseBatches(JsonElement batches)
+        {
+            if (batches.ValueKind != JsonValueKind.Array) return new List<PurchaseBatchDisplay>();
+
+            try
+            {
+                var list = batches.Deserialize<List<PurchaseBatch>>(JsonOpts);
+                if (list == null) return new List<PurchaseBatchDisplay>();
+
+                return list.Select(b => new PurchaseBatchDisplay
                 {
                     Source = b,
                     InvoiceNumber = b.InvoiceNumber,
@@ -208,649 +614,396 @@ namespace MyWPFCRUDApp.Services
             }
             catch
             {
-                // Malformed JSON — treat as "no history" rather than crashing the grid.
+                // Malformed batch data — treat as "no history" rather than crashing the grid.
                 return new List<PurchaseBatchDisplay>();
             }
         }
 
-        // Reads OpeningStock safely: NULL -> null, otherwise a double.
-        private static double? ReadOpeningStock(MySqlDataReader reader)
-            => reader["OpeningStock"] == DBNull.Value ? (double?)null : Convert.ToDouble(reader["OpeningStock"]);
+        private static ProductDisplayModel ToDisplay(ProductApiDto d) => new()
+        {
+            Id = d.Id,
+            ProductCode = d.ProductCode,
+            ProductName = d.ProductName,
+            Barcode = d.Barcode,
+            CategoryId = d.CategoryId,
+            CategoryName = string.IsNullOrEmpty(d.CategoryName) ? "N/A" : d.CategoryName,
+            SubCategoryId = d.SubCategoryId,
+            SubCategoryName = string.IsNullOrEmpty(d.SubCategoryName) ? "N/A" : d.SubCategoryName,
+            UnitId = d.UnitId,
+            UnitName = string.IsNullOrEmpty(d.UnitName) ? "N/A" : d.UnitName,
+            Quantity = d.Quantity,
+            PurchaseBatches = new ObservableCollection<PurchaseBatchDisplay>(ParsePurchaseBatches(d.PurchaseBatches)),
+            PurchasePrice = d.PurchasePrice,
+            RetailSalePrice = d.RetailSalePrice,
+            WholesalePrice = d.WholesalePrice,
+            MRP = d.MRP,
+            DiscountPercentage = d.DiscountPercentage,
+            CGST = d.CGST,
+            SGST = d.SGST,
+            IGST = d.IGST,
+            CESS = d.CESS,
+            HSNCode = d.HSNCode,
+            PartGroup = d.PartGroup,
+            Description = d.Description,
+            Godown = d.Godown,
+            Rack = d.Rack,
+            OpeningStock = d.OpeningStock,
+            Batch = d.Batch,
+            MfgDate = d.MfgDate,
+            ExpDate = d.ExpDate,
+            Size = d.Size,
+            Colour = d.Colour,
+            IMEI1 = d.IMEI1,
+            IMEI2 = d.IMEI2
+        };
 
-        // Returns display list with joined CategoryName, SubCategoryName, UnitName
+        private static MProducts ToProduct(ProductApiDto d) => new()
+        {
+            Id = d.Id,
+            ProductCode = d.ProductCode,
+            ProductName = d.ProductName,
+            Barcode = d.Barcode,
+            CategoryId = d.CategoryId,
+            SubCategoryId = d.SubCategoryId,
+            UnitId = d.UnitId,
+            HSNCode = d.HSNCode,
+            PartGroup = d.PartGroup,
+            Description = d.Description,
+            PurchasePrice = d.PurchasePrice,
+            RetailSalePrice = d.RetailSalePrice,
+            WholesalePrice = d.WholesalePrice,
+            DiscountPercentage = d.DiscountPercentage,
+            CGST = d.CGST,
+            SGST = d.SGST,
+            IGST = d.IGST,
+            CESS = d.CESS,
+            MRP = d.MRP,
+            Godown = d.Godown,
+            Rack = d.Rack,
+            OpeningStock = d.OpeningStock,
+            Batch = d.Batch,
+            MfgDate = d.MfgDate,
+            ExpDate = d.ExpDate,
+            Size = d.Size,
+            Colour = d.Colour,
+            IMEI1 = d.IMEI1,
+            IMEI2 = d.IMEI2,
+            createdDate = d.CreatedDate ?? default,
+            createdBy = d.CreatedBy,
+            modifiedDate = d.ModifiedDate ?? default,
+            modifiedBy = d.ModifiedBy
+        };
+
+        private ProductApiRequest ToRequest(MProducts p) => new()
+        {
+            ProductCode = p.ProductCode,
+            ProductName = p.ProductName,
+            CategoryId = p.CategoryId,
+            SubCategoryId = p.SubCategoryId,
+            HSNCode = p.HSNCode,
+            PartGroup = p.PartGroup,
+            Description = p.Description,
+            RetailSalePrice = p.RetailSalePrice,
+            WholesalePrice = p.WholesalePrice,
+            DiscountPercentage = p.DiscountPercentage,
+            CGST = p.CGST,
+            SGST = p.SGST,
+            IGST = p.IGST,
+            CESS = p.CESS,
+            MRP = p.MRP,
+            Size = p.Size,
+            Colour = p.Colour,
+            Barcode = p.Barcode,
+            UnitId = p.UnitId,
+            PurchasePrice = p.PurchasePrice,
+            Godown = p.Godown,
+            Rack = p.Rack,
+            Batch = p.Batch,
+            MfgDate = p.MfgDate,
+            ExpDate = p.ExpDate,
+            IMEI1 = p.IMEI1,
+            IMEI2 = p.IMEI2,
+            OpeningStock = p.OpeningStock,   // null = "keep what is stored" on update
+            UserName = UserName
+        };
+
+        // ═════════════════════════ READS ═════════════════════════
+
+        // ─── GET PRODUCT COUNT ────────────────────────────────────────────────
+        // GET api/Product/Count
+        public long GetProductCount()
+        {
+            var r = ReadOrThrow("api/Product/Count");
+            return TryGetLong(r.Body, "count", out var count) ? count : 0;
+        }
+
+        // ─── GET DISPLAY LIST ─────────────────────────────────────────────────
+        // GET api/Product/GetAll. Category, sub-category and unit names and the stock
+        // (quantity + purchase batches) all come back in the one response.
+        // On failure the list is empty and LastError holds the reason.
+        // Prefer GetProductDisplayAsync() from screens, so the UI thread is not blocked.
         public List<ProductDisplayModel> GetProductDisplay()
         {
-            var list = new List<ProductDisplayModel>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"SELECT p.*, 
-    c.CategoryName, 
-    sc.SubCategoryName, 
-    u.UnitName,
-    pq.Quantity,
-    pq.PurchaseQuantity
-FROM MProducts p
-LEFT JOIN MCategory c        ON p.CategoryId    = c.Id
-LEFT JOIN MSubCategory sc    ON p.SubCategoryId = sc.Id
-LEFT JOIN MUnit u            ON p.UnitId        = u.Id
-LEFT JOIN ProductQuantity pq ON p.Barcode        = pq.Barcode
-ORDER BY p.createdDate";
-            var cmd = new MySqlCommand(sql, conn);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new ProductDisplayModel
-                {
-                    Id = reader.GetInt64("Id"),
-                    ProductCode = reader["ProductCode"] == DBNull.Value ? null : reader.GetString("ProductCode"),
-                    ProductName = reader.GetString("ProductName"),
-                    Barcode = reader.GetString("Barcode"),
-                    CategoryId = reader.GetInt64("CategoryId"),
-                    CategoryName = reader["CategoryName"] == DBNull.Value ? "N/A" : reader.GetString("CategoryName"),
-                    SubCategoryId = reader.GetInt64("SubCategoryId"),
-                    SubCategoryName = reader["SubCategoryName"] == DBNull.Value ? "N/A" : reader.GetString("SubCategoryName"),
-                    UnitId = reader.GetInt64("UnitId"),
-                    UnitName = reader["UnitName"] == DBNull.Value ? "N/A" : reader.GetString("UnitName"),
+            ClearError();
 
-                    Quantity = reader["Quantity"] == DBNull.Value ? 0 : Convert.ToInt64(reader["Quantity"]),
-                    PurchaseBatches = new ObservableCollection<PurchaseBatchDisplay>(ParsePurchaseBatches(
-                        reader["PurchaseQuantity"] == DBNull.Value ? null : reader["PurchaseQuantity"].ToString())),
-                    PurchasePrice = reader.GetDecimal("PurchasePrice"),
-                    RetailSalePrice = reader.GetDecimal("RetailSalePrice"),
-                    WholesalePrice = reader.GetDecimal("WholesalePrice"),
-                    MRP = reader.GetDecimal("MRP"),
-                    DiscountPercentage = reader.GetDouble("DiscountPercentage"),
-                    CGST = reader.GetDouble("CGST"),
-                    IGST = reader.GetDouble("IGST"),
-                    SGST = reader.GetDouble("SGST"),
-                    CESS = reader.GetDouble("CESS"),
-                    HSNCode = reader["HSNCode"] == DBNull.Value ? null : reader.GetString("HSNCode"),
-                    PartGroup = reader["PartGroup"] == DBNull.Value ? null : reader.GetString("PartGroup"),
-                    Description = reader["Description"] == DBNull.Value ? null : reader.GetString("Description"),
-                    Godown = reader["Godown"] == DBNull.Value ? null : reader.GetString("Godown"),
-                    Rack = reader["Rack"] == DBNull.Value ? (long?)null : Convert.ToInt64(reader["Rack"]),
-                    OpeningStock = ReadOpeningStock(reader),                                                  // NEW
-                    Batch = reader["Batch"] == DBNull.Value ? null : reader.GetString("Batch"),
-                    MfgDate = reader["MfgDate"] == DBNull.Value ? null : reader.GetDateTime("MfgDate"),
-                    ExpDate = reader["ExpDate"] == DBNull.Value ? null : reader.GetDateTime("ExpDate"),
-                    Size = reader["Size"] == DBNull.Value ? null : reader.GetString("Size"),
-                    Colour = reader["Colour"] == DBNull.Value ? null : reader.GetString("Colour"),
-                    IMEI1 = reader["IMEI1"] == DBNull.Value ? null : reader.GetString("IMEI1"),
-                    IMEI2 = reader["IMEI2"] == DBNull.Value ? null : reader.GetString("IMEI2"),
-                });
+            var sw = Stopwatch.StartNew();
+            var r = Call(HttpMethod.Get, "api/Product/GetAll");
+            var fetchMs = sw.ElapsedMilliseconds;
+
+            if (!r.Ok)
+            {
+                SetError(r);
+                return new List<ProductDisplayModel>();
             }
+
+            var resp = Deserialize<ProductListResponse>(r.Body);
+            if (resp == null)
+            {
+                LastError = "Unexpected response from the server.";
+                LastErrorDetails = LastError + Environment.NewLine + Truncate(r.Body, 2000);
+                return new List<ProductDisplayModel>();
+            }
+
+            StoreCache(resp.Products);
+
+            var list = resp.Products.Select(ToDisplay).ToList();
+
+            // Shows in the Visual Studio Output window: separates server+download time from
+            // the time spent parsing and building the models.
+            Debug.WriteLine(
+                $"[ProductService] GetAll: {resp.Products.Count} products, {r.Body.Length / 1024} KB, " +
+                $"fetch {fetchMs} ms, parse+map {sw.ElapsedMilliseconds - fetchMs} ms");
+
             return list;
         }
 
-        // ─── SAVE PURCHASE BATCH ORDER ─────────────────────────────────────────
-        // Re-serializes the batches in their new order into
-        // ProductQuantity.PurchaseQuantity.
-        public bool SavePurchaseBatchOrder(string barcode, IEnumerable<PurchaseBatch> orderedBatches)
+        // ─── GET DISPLAY LIST (async) ─────────────────────────────────────────
+        // Same result as GetProductDisplay(), but runs off the UI thread:
+        //     IsBusy = true;
+        //     var items = await service.GetProductDisplayAsync();
+        //     IsBusy = false;
+        // Check LastError when the list comes back empty.
+        public Task<List<ProductDisplayModel>> GetProductDisplayAsync()
+            => Task.Run(() => GetProductDisplay());
+
+        // ─── GET DISPLAY LIST (cached) ────────────────────────────────────────
+        // Returns the last loaded list at once (fresh display objects each time, so selection
+        // state starts clean), or null if nothing has been loaded yet or a save has cleared it.
+        // Typical use on screen open: show this immediately, then await GetProductDisplayAsync()
+        // and replace it, so quantities from purchases / sales elsewhere are never left stale.
+        public List<ProductDisplayModel>? GetCachedProductDisplay()
         {
-            LastError = null;
-            try
-            {
-                var json = JsonSerializer.Serialize(orderedBatches.ToList());
+            List<ProductApiDto>? snapshot;
+            lock (CacheLock) snapshot = _cachedProducts;
 
-                using var conn = new MySqlConnection(Con);
-                conn.Open();
-                using var cmd = new MySqlCommand(@"
-                    UPDATE ProductQuantity
-                    SET    PurchaseQuantity = @Json,
-                           ModifiedDate     = @Now,
-                           ModifiedBy       = @User
-                    WHERE  Barcode = @Barcode", conn);
-
-                cmd.Parameters.AddWithValue("@Json", json);
-                cmd.Parameters.AddWithValue("@Now", DateTime.Now);
-                cmd.Parameters.AddWithValue("@User", "ADMIN");
-                cmd.Parameters.AddWithValue("@Barcode", barcode);
-
-                return cmd.ExecuteNonQuery() > 0;
-            }
-            catch (Exception ex)
-            {
-                LastError = ex.Message;
-                return false;
-            }
+            return snapshot?.Select(ToDisplay).ToList();
         }
 
-        public bool InsertProduct(MProducts p)
-        {
-            LastError = null;
-
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            using var trans = conn.BeginTransaction();
-            try
-            {
-                var productSql = @"INSERT INTO MProducts (
-    ProductCode, ProductName, Barcode, CategoryId, SubCategoryId, UnitId, 
-    HSNCode, PartGroup, Description, PurchasePrice, RetailSalePrice, 
-    WholesalePrice, DiscountPercentage, CGST, SGST, IGST, CESS, MRP, 
-    Godown, Rack, OpeningStock, Batch, MfgDate, ExpDate, Size, Colour, 
-    IMEI1, IMEI2, CreatedDate, CreatedBy -- Match case sensitivity of SQL
-) VALUES (
-    @ProductCode, @ProductName, @Barcode, @CategoryId, @SubCategoryId, @UnitId,
-    @HSNCode, @PartGroup, @Description, @PurchasePrice, @RetailSalePrice, 
-    @WholesalePrice, @DiscountPercentage, @CGST, @SGST, @IGST, @CESS, @MRP, 
-    @Godown, @Rack, @OpeningStock, @Batch, @MfgDate, @ExpDate, @Size, @Colour, 
-    @IMEI1, @IMEI2, @CreatedDate, @CreatedBy
-)";
-
-                using var cmdProd = new MySqlCommand(productSql, conn, trans);
-                cmdProd.Parameters.AddWithValue("@ProductCode", p.ProductCode ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@ProductName", p.ProductName);
-                cmdProd.Parameters.AddWithValue("@Barcode", p.Barcode);
-                cmdProd.Parameters.AddWithValue("@CategoryId", p.CategoryId);
-                cmdProd.Parameters.AddWithValue("@SubCategoryId", p.SubCategoryId);
-                cmdProd.Parameters.AddWithValue("@HSNCode", p.HSNCode ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@PartGroup", p.PartGroup ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@Description", p.Description ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@PurchasePrice", p.PurchasePrice);
-                cmdProd.Parameters.AddWithValue("@RetailSalePrice", p.RetailSalePrice);
-                cmdProd.Parameters.AddWithValue("@WholesalePrice", p.WholesalePrice);
-                cmdProd.Parameters.AddWithValue("@DiscountPercentage", p.DiscountPercentage);
-                cmdProd.Parameters.AddWithValue("@CGST", p.CGST);
-                cmdProd.Parameters.AddWithValue("@SGST", p.SGST);
-                cmdProd.Parameters.AddWithValue("@IGST", p.IGST);
-                cmdProd.Parameters.AddWithValue("@UnitId", p.UnitId);
-                cmdProd.Parameters.AddWithValue("@CESS", p.CESS);
-                cmdProd.Parameters.AddWithValue("@MRP", p.MRP);
-                cmdProd.Parameters.AddWithValue("@Godown", p.Godown ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@Rack", p.Rack ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@OpeningStock", p.OpeningStock ?? (object)DBNull.Value);     // NEW
-                cmdProd.Parameters.AddWithValue("@Batch", p.Batch ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@MfgDate", p.MfgDate ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@ExpDate", p.ExpDate ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@Size", p.Size ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@Colour", p.Colour ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@IMEI1", p.IMEI1 ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@IMEI2", p.IMEI2 ?? (object)DBNull.Value);
-                cmdProd.Parameters.AddWithValue("@createdDate", DateTime.Now);
-                cmdProd.Parameters.AddWithValue("@createdBy", "ADMIN");
-                cmdProd.Parameters.AddWithValue("@modifiedBy", "");
-                cmdProd.Parameters.AddWithValue("@modifiedDate", DateTime.Now);
-                cmdProd.ExecuteNonQuery();
-
-                var qtySql = @"INSERT INTO ProductQuantity (
-    ProductCode, Barcode, Quantity, MinimumSellingQuantity, createdDate, createdBy
-) VALUES (
-    @ProductCode, @Barcode, 0, 1, @createdDate, @createdBy 
-)";
-
-                using var cmdQty = new MySqlCommand(qtySql, conn, trans);
-                cmdQty.Parameters.AddWithValue("@ProductCode", p.ProductCode ?? "");
-                cmdQty.Parameters.AddWithValue("@Barcode", p.Barcode);
-                cmdQty.Parameters.AddWithValue("@createdDate", DateTime.Now);
-                cmdQty.Parameters.AddWithValue("@createdBy", "ADMIN");
-                cmdQty.ExecuteNonQuery();
-
-                trans.Commit();
-                return true;
-            }
-            catch (Exception ex)
-            {
-                trans.Rollback();
-                LastError = ex.Message;
-                return false;
-            }
-        }
-
-        // ─── UPDATE ────────────────────────────────────────────────────────────
-        public bool UpdateProduct(MProducts p)
-        {
-            LastError = null;
-
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            using var trans = conn.BeginTransaction();
-            try
-            {
-                var sql = @"UPDATE MProducts SET
-                    ProductName        = @ProductName,
-                    ProductCode        = @ProductCode,
-                    Barcode            = @Barcode,
-                    CategoryId         = @CategoryId,
-                    SubCategoryId      = @SubCategoryId,
-                    HSNCode            = @HSNCode,
-                    Description        = @Description,
-                    PurchasePrice      = @PurchasePrice,
-                    RetailSalePrice    = @RetailSalePrice,
-                    WholesalePrice     = @WholesalePrice,
-                    MRP                = @MRP,
-                    CGST               = @CGST,
-                    SGST               = @SGST,
-                    IGST               = @IGST,
-                    CESS               = @CESS,
-                    Rack               = @Rack,
-                    OpeningStock       = @OpeningStock,
-                    Batch              = @Batch,
-                    MfgDate            = @MfgDate,
-                    ExpDate            = @ExpDate,
-                    Size               = @Size,
-                    Colour             = @Colour,
-                    modifiedDate       = @modifiedDate,
-                    modifiedBy         = @modifiedBy
-                WHERE Id = @Id";
-
-                using var cmd = new MySqlCommand(sql, conn, trans);
-                cmd.Parameters.AddWithValue("@ProductName", p.ProductName);
-                cmd.Parameters.AddWithValue("@ProductCode", p.ProductCode ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@Barcode", p.Barcode);
-                cmd.Parameters.AddWithValue("@CategoryId", p.CategoryId);
-                cmd.Parameters.AddWithValue("@SubCategoryId", p.SubCategoryId);
-                cmd.Parameters.AddWithValue("@HSNCode", p.HSNCode ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@Description", p.Description ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@PurchasePrice", p.PurchasePrice);
-                cmd.Parameters.AddWithValue("@RetailSalePrice", p.RetailSalePrice);
-                cmd.Parameters.AddWithValue("@WholesalePrice", p.WholesalePrice);
-                cmd.Parameters.AddWithValue("@MRP", p.MRP);
-                cmd.Parameters.AddWithValue("@CGST", p.CGST);
-                cmd.Parameters.AddWithValue("@IGST", p.IGST);
-                cmd.Parameters.AddWithValue("@SGST", p.SGST);
-                cmd.Parameters.AddWithValue("@CESS", p.CESS);
-                cmd.Parameters.AddWithValue("@Rack", p.Rack ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@OpeningStock", p.OpeningStock ?? (object)DBNull.Value);         // NEW
-                cmd.Parameters.AddWithValue("@Batch", p.Batch ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@MfgDate", p.MfgDate ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@ExpDate", p.ExpDate ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@Size", p.Size ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@Colour", p.Colour ?? (object)DBNull.Value);
-                cmd.Parameters.AddWithValue("@modifiedDate", DateTime.Now);
-                cmd.Parameters.AddWithValue("@modifiedBy", "admin");
-                cmd.Parameters.AddWithValue("@Id", p.Id);
-                cmd.ExecuteNonQuery();
-
-                trans.Commit();
-                return true;
-            }
-            catch (Exception ex)
-            {
-                trans.Rollback();
-                LastError = ex.Message;
-                return false;
-            }
-        }
-
-        // ─── DELETE ────────────────────────────────────────────────────────────
-        public bool DeleteProduct(long id)
-        {
-            LastError = null;
-
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            using var trans = conn.BeginTransaction();
-            try
-            {
-                string? barcode = null;
-                using (var cmdGet = new MySqlCommand(
-                    "SELECT Barcode FROM MProducts WHERE Id = @Id", conn, trans))
-                {
-                    cmdGet.Parameters.AddWithValue("@Id", id);
-                    barcode = cmdGet.ExecuteScalar() as string;
-                }
-
-                using (var cmdDel = new MySqlCommand(
-                    "DELETE FROM MProducts WHERE Id = @Id", conn, trans))
-                {
-                    cmdDel.Parameters.AddWithValue("@Id", id);
-                    cmdDel.ExecuteNonQuery();
-                }
-
-                if (!string.IsNullOrEmpty(barcode))
-                {
-                    using var cmdQty = new MySqlCommand(
-                        "DELETE FROM ProductQuantity WHERE Barcode = @Barcode", conn, trans);
-                    cmdQty.Parameters.AddWithValue("@Barcode", barcode);
-                    cmdQty.ExecuteNonQuery();
-                }
-
-                trans.Commit();
-                return true;
-            }
-            catch (Exception ex)
-            {
-                trans.Rollback();
-                LastError = ex.Message;
-                return false;
-            }
-        }
-
-        // ─── GET ALL ───────────────────────────────────────────────────────────
+        // ─── GET ALL ──────────────────────────────────────────────────────────
         public List<MProducts> GetProducts()
         {
-            var list = new List<MProducts>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-
-            using var cmd = new MySqlCommand(
-                "SELECT * FROM MProducts ORDER BY CreatedDate", conn);
-            using var reader = cmd.ExecuteReader();
-
-            while (reader.Read())
-            {
-                list.Add(new MProducts
-                {
-                    Id = Convert.ToInt64(reader["Id"]),
-                    ProductCode = reader["ProductCode"] == DBNull.Value ? null : reader["ProductCode"].ToString(),
-                    ProductName = reader["ProductName"].ToString()!,
-                    Barcode = reader["Barcode"].ToString()!,
-                    CategoryId = Convert.ToInt64(reader["CategoryId"]),
-                    SubCategoryId = Convert.ToInt64(reader["SubCategoryId"]),
-                    HSNCode = reader["HSNCode"] == DBNull.Value ? null : reader["HSNCode"].ToString(),
-                    PartGroup = reader["PartGroup"] == DBNull.Value ? null : reader["PartGroup"].ToString(),
-                    Description = reader["Description"] == DBNull.Value ? null : reader["Description"].ToString(),
-                    PurchasePrice = Convert.ToDecimal(reader["PurchasePrice"]),
-                    RetailSalePrice = Convert.ToDecimal(reader["RetailSalePrice"]),
-                    WholesalePrice = Convert.ToDecimal(reader["WholesalePrice"]),
-                    DiscountPercentage = Convert.ToDouble(reader["DiscountPercentage"]),
-                    CGST = Convert.ToDouble(reader["CGST"]),
-                    SGST = Convert.ToDouble(reader["SGST"]),
-                    CESS = Convert.ToDouble(reader["CESS"]),
-                    IGST = Convert.ToDouble(reader["IGST"]),
-                    MRP = Convert.ToDecimal(reader["MRP"]),
-                    Godown = reader["Godown"] == DBNull.Value ? null : reader["Godown"].ToString(),
-                    Rack = reader["Rack"] == DBNull.Value ? (long?)null : Convert.ToInt64(reader["Rack"]),
-                    OpeningStock = ReadOpeningStock(reader),                                                  // NEW
-                    Batch = reader["Batch"] == DBNull.Value ? null : reader["Batch"].ToString(),
-                    MfgDate = reader["MfgDate"] == DBNull.Value ? null : Convert.ToDateTime(reader["MfgDate"]),
-                    ExpDate = reader["ExpDate"] == DBNull.Value ? null : Convert.ToDateTime(reader["ExpDate"]),
-                    Size = reader["Size"] == DBNull.Value ? null : reader["Size"].ToString(),
-                    Colour = reader["Colour"] == DBNull.Value ? null : reader["Colour"].ToString(),
-                    IMEI1 = reader["IMEI1"] == DBNull.Value ? null : reader["IMEI1"].ToString(),
-                    IMEI2 = reader["IMEI2"] == DBNull.Value ? null : reader["IMEI2"].ToString(),
-                    createdDate = Convert.ToDateTime(reader["createdDate"]),
-                    createdBy = reader["createdBy"] == DBNull.Value ? null : reader["createdBy"].ToString(),
-                    modifiedDate = Convert.ToDateTime(reader["modifiedDate"]),
-                    modifiedBy = reader["modifiedBy"] == DBNull.Value ? null : reader["modifiedBy"].ToString(),
-                });
-            }
-
-            return list;
+            var r = ReadOrThrow("api/Product/GetAll");
+            var resp = Deserialize<ProductListResponse>(r.Body);
+            return resp?.Products.Select(ToProduct).ToList() ?? new List<MProducts>();
         }
 
-        // ─── GET BY BARCODE ────────────────────────────────────────────────────
-        // Returns a FULLY populated MProducts — every column, same as
-        // GetProducts(). (Includes OpeningStock so bulk edit, which loads the
-        // row from here and passes it to UpdateProduct, never wipes it.)
+        // ─── GET BY BARCODE ───────────────────────────────────────────────────
+        // Returns null when no product has that barcode. Throws on server / network errors.
         public MProducts? GetByBarcode(string barcode)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
+            var r = ReadOrThrow($"api/Product/GetByBarcode/{Uri.EscapeDataString(barcode)}", allowNotFound: true);
+            if (r.Status == HttpStatusCode.NotFound) return null;
 
-            using var cmd = new MySqlCommand(
-                "SELECT * FROM MProducts WHERE Barcode = @Barcode LIMIT 1", conn);
-            cmd.Parameters.AddWithValue("@Barcode", barcode);
-
-            using var reader = cmd.ExecuteReader();
-            if (!reader.Read()) return null;
-
-            return new MProducts
-            {
-                Id = Convert.ToInt64(reader["Id"]),
-                ProductCode = reader["ProductCode"] == DBNull.Value ? null : reader["ProductCode"].ToString(),
-                ProductName = reader["ProductName"].ToString()!,
-                Barcode = reader["Barcode"].ToString()!,
-                CategoryId = Convert.ToInt64(reader["CategoryId"]),
-                SubCategoryId = Convert.ToInt64(reader["SubCategoryId"]),
-                UnitId = Convert.ToInt64(reader["UnitId"]),
-                HSNCode = reader["HSNCode"] == DBNull.Value ? null : reader["HSNCode"].ToString(),
-                PartGroup = reader["PartGroup"] == DBNull.Value ? null : reader["PartGroup"].ToString(),
-                Description = reader["Description"] == DBNull.Value ? null : reader["Description"].ToString(),
-                PurchasePrice = Convert.ToDecimal(reader["PurchasePrice"]),
-                RetailSalePrice = Convert.ToDecimal(reader["RetailSalePrice"]),
-                WholesalePrice = Convert.ToDecimal(reader["WholesalePrice"]),
-                DiscountPercentage = Convert.ToDouble(reader["DiscountPercentage"]),
-                CGST = Convert.ToDouble(reader["CGST"]),
-                SGST = Convert.ToDouble(reader["SGST"]),
-                IGST = Convert.ToDouble(reader["IGST"]),
-                CESS = Convert.ToDouble(reader["CESS"]),
-                MRP = Convert.ToDecimal(reader["MRP"]),
-                Godown = reader["Godown"] == DBNull.Value ? null : reader["Godown"].ToString(),
-                Rack = reader["Rack"] == DBNull.Value ? (long?)null : Convert.ToInt64(reader["Rack"]),
-                OpeningStock = ReadOpeningStock(reader),                                                      // NEW
-                Batch = reader["Batch"] == DBNull.Value ? null : reader["Batch"].ToString(),
-                MfgDate = reader["MfgDate"] == DBNull.Value ? null : Convert.ToDateTime(reader["MfgDate"]),
-                ExpDate = reader["ExpDate"] == DBNull.Value ? null : Convert.ToDateTime(reader["ExpDate"]),
-                Size = reader["Size"] == DBNull.Value ? null : reader["Size"].ToString(),
-                Colour = reader["Colour"] == DBNull.Value ? null : reader["Colour"].ToString(),
-                IMEI1 = reader["IMEI1"] == DBNull.Value ? null : reader["IMEI1"].ToString(),
-                IMEI2 = reader["IMEI2"] == DBNull.Value ? null : reader["IMEI2"].ToString(),
-                createdDate = reader["createdDate"] == DBNull.Value ? default : Convert.ToDateTime(reader["createdDate"]),
-                createdBy = reader["createdBy"] == DBNull.Value ? null : reader["createdBy"].ToString(),
-                modifiedDate = reader["modifiedDate"] == DBNull.Value ? default : Convert.ToDateTime(reader["modifiedDate"]),
-                modifiedBy = reader["modifiedBy"] == DBNull.Value ? null : reader["modifiedBy"].ToString(),
-            };
+            var dto = Deserialize<ProductApiDto>(r.Body);
+            return dto == null ? null : ToProduct(dto);
         }
 
-        // ─── GET BY PRODUCT CODE ───────────────────────────────────────────────
+        // ─── GET BY PRODUCT CODE ──────────────────────────────────────────────
         public MProducts? GetByProductCode(string code)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
+            var r = ReadOrThrow($"api/Product/GetByProductCode/{Uri.EscapeDataString(code)}", allowNotFound: true);
+            if (r.Status == HttpStatusCode.NotFound) return null;
 
-            using var cmd = new MySqlCommand(
-                "SELECT * FROM MProducts WHERE ProductCode = @Code LIMIT 1", conn);
-            cmd.Parameters.AddWithValue("@Code", code);
-
-            using var reader = cmd.ExecuteReader();
-            if (!reader.Read()) return null;
-
-            return new MProducts
-            {
-                Id = Convert.ToInt64(reader["Id"]),
-                ProductCode = reader["ProductCode"] == DBNull.Value ? null : reader["ProductCode"].ToString(),
-                ProductName = reader["ProductName"].ToString()!,
-                Barcode = reader["Barcode"].ToString()!,
-                CategoryId = Convert.ToInt64(reader["CategoryId"]),
-                SubCategoryId = Convert.ToInt64(reader["SubCategoryId"]),
-                UnitId = Convert.ToInt64(reader["UnitId"]),
-                HSNCode = reader["HSNCode"] == DBNull.Value ? null : reader["HSNCode"].ToString(),
-                PartGroup = reader["PartGroup"] == DBNull.Value ? null : reader["PartGroup"].ToString(),
-                Description = reader["Description"] == DBNull.Value ? null : reader["Description"].ToString(),
-                PurchasePrice = Convert.ToDecimal(reader["PurchasePrice"]),
-                RetailSalePrice = Convert.ToDecimal(reader["RetailSalePrice"]),
-                WholesalePrice = Convert.ToDecimal(reader["WholesalePrice"]),
-                DiscountPercentage = Convert.ToDouble(reader["DiscountPercentage"]),
-                CGST = Convert.ToDouble(reader["CGST"]),
-                SGST = Convert.ToDouble(reader["SGST"]),
-                IGST = Convert.ToDouble(reader["IGST"]),
-                CESS = Convert.ToDouble(reader["CESS"]),
-                MRP = Convert.ToDecimal(reader["MRP"]),
-                Godown = reader["Godown"] == DBNull.Value ? null : reader["Godown"].ToString(),
-                Rack = reader["Rack"] == DBNull.Value ? (long?)null : Convert.ToInt64(reader["Rack"]),
-                OpeningStock = ReadOpeningStock(reader),                                                      // NEW
-                Batch = reader["Batch"] == DBNull.Value ? null : reader["Batch"].ToString(),
-                MfgDate = reader["MfgDate"] == DBNull.Value ? null : Convert.ToDateTime(reader["MfgDate"]),
-                ExpDate = reader["ExpDate"] == DBNull.Value ? null : Convert.ToDateTime(reader["ExpDate"]),
-                Size = reader["Size"] == DBNull.Value ? null : reader["Size"].ToString(),
-                Colour = reader["Colour"] == DBNull.Value ? null : reader["Colour"].ToString(),
-                IMEI1 = reader["IMEI1"] == DBNull.Value ? null : reader["IMEI1"].ToString(),
-                IMEI2 = reader["IMEI2"] == DBNull.Value ? null : reader["IMEI2"].ToString(),
-                createdDate = reader["createdDate"] == DBNull.Value ? default : Convert.ToDateTime(reader["createdDate"]),
-                createdBy = reader["createdBy"] == DBNull.Value ? null : reader["createdBy"].ToString(),
-                modifiedDate = reader["modifiedDate"] == DBNull.Value ? default : Convert.ToDateTime(reader["modifiedDate"]),
-                modifiedBy = reader["modifiedBy"] == DBNull.Value ? null : reader["modifiedBy"].ToString(),
-            };
+            var dto = Deserialize<ProductApiDto>(r.Body);
+            return dto == null ? null : ToProduct(dto);
         }
 
-        // ─── REDUCE STOCK ──────────────────────────────────────────────────────
-        public (bool Success, long RemainingQty, string? Error) ReduceStock(
-            string barcode, long quantity)
+        // ─── BARCODES ─────────────────────────────────────────────────────────
+        // GET api/Product/LastBarcode
+        public string? GetLastBarcode()
+        {
+            var r = ReadOrThrow("api/Product/LastBarcode");
+            return GetString(r.Body, "barcode");
+        }
+
+        // GET api/Product/LastAutoBarcode  (e.g. "GR7809"; numeric scanned barcodes are skipped)
+        public string? GetLastAutoBarcode()
+        {
+            var r = ReadOrThrow("api/Product/LastAutoBarcode");
+            return GetString(r.Body, "barcode");
+        }
+
+        // GET api/Product/NextBarcode  (e.g. "GR7809" -> "GR7810"; "M{count+1}" if there are none yet).
+        // Lets the server do the increment, so you no longer need GetLastAutoBarcode + your own logic.
+        public string? GetNextBarcode()
+        {
+            var r = ReadOrThrow("api/Product/NextBarcode");
+            return GetString(r.Body, "barcode");
+        }
+
+        // Returns the OpeningStock currently stored for a product (0 if NULL / not found).
+        // GET api/Product/Get/{id}
+        // Not needed around Insert / Update any more: the API applies opening stock changes itself.
+        public double GetOpeningStockById(long id)
+        {
+            var r = ReadOrThrow($"api/Product/Get/{id}", allowNotFound: true);
+            if (r.Status == HttpStatusCode.NotFound) return 0;
+
+            return Deserialize<ProductApiDto>(r.Body)?.OpeningStock ?? 0;
+        }
+
+        // ═════════════════════════ PRODUCT WRITES ═════════════════════════
+
+        // ─── INSERT ───────────────────────────────────────────────────────────
+        // POST api/Product/Create. The API also creates the stock row, starting at the
+        // product's OpeningStock.
+        public bool InsertProduct(MProducts p)
+            => Write(HttpMethod.Post, "api/Product/Create", ToRequest(p));
+
+        // ─── UPDATE ───────────────────────────────────────────────────────────
+        // PUT api/Product/Update/{id}. The API applies any OpeningStock change to the current
+        // stock and keeps the stock row's barcode in sync.
+        // Send the FULL product (e.g. from GetByBarcode): the API writes every field.
+        public bool UpdateProduct(MProducts p)
+            => Write(HttpMethod.Put, $"api/Product/Update/{p.Id}", ToRequest(p));
+
+        // ─── DELETE ───────────────────────────────────────────────────────────
+        // DELETE api/Product/Delete/{id}. Also deletes the stock row.
+        public bool DeleteProduct(long id)
+            => Write(HttpMethod.Delete, $"api/Product/Delete/{id}");
+
+        // ─── DISCOUNT ─────────────────────────────────────────────────────────
+        // PUT api/Product/UpdateDiscount/{id}
+        public bool UpdateDiscountAndSalePrice(long id, double discountPercentage, decimal retailSalePrice)
+            => Write(HttpMethod.Put, $"api/Product/UpdateDiscount/{id}", new
+            {
+                DiscountPercentage = discountPercentage,
+                RetailSalePrice = retailSalePrice,
+                UserName
+            });
+
+        // POST api/Product/BulkUpdateDiscount: many products in one call (use this in bulk discount
+        // instead of calling UpdateDiscountAndSalePrice in a loop). Returns false if any id was not found.
+        public bool BulkUpdateDiscountAndSalePrice(IEnumerable<(long Id, double Discount, decimal SalePrice)> items)
+        {
+            ClearError();
+
+            var body = new
+            {
+                Items = items.Select(i => new { i.Id, DiscountPercentage = i.Discount, RetailSalePrice = i.SalePrice }).ToList(),
+                UserName
+            };
+
+            var r = Call(HttpMethod.Post, "api/Product/BulkUpdateDiscount", body);
+            if (!r.Ok)
+            {
+                SetError(r);
+                ShowFailureDialog();
+                return false;
+            }
+
+            InvalidateProductCache();
+
+            try
+            {
+                using var doc = JsonDocument.Parse(r.Body);
+                if (doc.RootElement.TryGetProperty("notFoundIds", out var nf) &&
+                    nf.ValueKind == JsonValueKind.Array && nf.GetArrayLength() > 0)
+                {
+                    LastError = "Some products were not found: " +
+                                string.Join(", ", nf.EnumerateArray().Select(x => x.ToString()));
+                    LastErrorDetails = LastError;
+                    return false;
+                }
+            }
+            catch { /* ignore parse problems; the update itself succeeded */ }
+
+            return true;
+        }
+
+        // ═════════════════════════ STOCK ═════════════════════════
+
+        // ─── SAVE PURCHASE BATCH ORDER ────────────────────────────────────────
+        // PUT api/Product/SavePurchaseOrder/{barcode}
+        public bool SavePurchaseBatchOrder(string barcode, IEnumerable<PurchaseBatch> orderedBatches)
+            => Write(HttpMethod.Put, $"api/Product/SavePurchaseOrder/{Uri.EscapeDataString(barcode)}", new
+            {
+                Batches = orderedBatches.ToList(),
+                UserName
+            });
+
+        // ─── REDUCE STOCK ─────────────────────────────────────────────────────
+        // POST api/Product/ReduceStock. Atomic on the server: it only reduces when enough stock is left.
+        public (bool Success, long RemainingQty, string? Error) ReduceStock(string barcode, long quantity)
         {
             if (string.IsNullOrEmpty(barcode) || quantity <= 0)
                 return (false, 0, "Invalid barcode or quantity.");
 
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            using var trans = conn.BeginTransaction();
-            try
+            var r = Call(HttpMethod.Post, "api/Product/ReduceStock", new
             {
-                long currentQty = 0;
-                object? rowId = null;
+                Barcode = barcode,
+                Quantity = quantity,
+                UserName = "WPFUser"
+            });
 
-                using (var cmdSelect = new MySqlCommand(
-                    "SELECT Id, Quantity FROM ProductQuantity WHERE Barcode = @Barcode LIMIT 1 FOR UPDATE",
-                    conn, trans))
-                {
-                    cmdSelect.Parameters.AddWithValue("@Barcode", barcode);
-                    using var reader = cmdSelect.ExecuteReader();
-                    if (!reader.Read())
-                        return (false, 0, "Product not found in stock.");
+            TryGetLong(r.Body, "remainingQuantity", out var remaining);
 
-                    rowId = reader["Id"];
-                    currentQty = Convert.ToInt64(reader["Quantity"]);
-                }
+            if (r.Ok) InvalidateProductCache();
+            else SetError(r);
 
-                if (currentQty < quantity)
-                    return (false, currentQty, $"Insufficient stock. Only {currentQty} left.");
-
-                using var cmdUpdate = new MySqlCommand(@"
-                    UPDATE ProductQuantity
-                    SET    Quantity     = Quantity - @Qty,
-                           ModifiedDate = @ModifiedDate,
-                           ModifiedBy   = @ModifiedBy
-                    WHERE  Id           = @Id", conn, trans);
-
-                cmdUpdate.Parameters.AddWithValue("@Qty", quantity);
-                cmdUpdate.Parameters.AddWithValue("@modifiedDate", DateTime.Now);
-                cmdUpdate.Parameters.AddWithValue("@modifiedBy", "WPFUser");
-                cmdUpdate.Parameters.AddWithValue("@Id", rowId);
-                cmdUpdate.ExecuteNonQuery();
-
-                trans.Commit();
-                return (true, currentQty - quantity, null);
-            }
-            catch (Exception ex)
-            {
-                trans.Rollback();
-                return (false, 0, ex.Message);
-            }
+            return r.Ok
+                ? (true, remaining, null)
+                : (false, remaining, r.Error);   // 409 = insufficient stock, 404 = not in stock
         }
 
-        // ─── ADD TO QUANTITY (relative change) ────────────────────────────────────
-        // Adds `delta` (may be negative) to ProductQuantity.Quantity in one atomic
-        // UPDATE and never lets stock drop below 0. Used so that entering or changing
-        // a product's OpeningStock is reflected in its current stock.
+        // ─── ADD TO QUANTITY (relative change) ────────────────────────────────
+        // POST api/Product/AddQuantity. Delta may be negative; stock never drops below 0.
+        // WARNING: do NOT call this around InsertProduct / UpdateProduct for opening stock.
+        // The API already does that, so calling it too would apply the opening stock twice.
+        // Use it only for manual stock adjustments.
         public bool AddToProductQuantity(string barcode, long delta)
         {
             if (string.IsNullOrWhiteSpace(barcode) || delta == 0) return true;
 
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-
-            using var cmd = new MySqlCommand(@"
-        UPDATE ProductQuantity
-        SET    Quantity     = GREATEST(0, Quantity + @Delta),
-               ModifiedDate = @Now,
-               ModifiedBy   = @User
-        WHERE  Barcode = @Barcode", conn);
-
-            cmd.Parameters.AddWithValue("@Delta", delta);
-            cmd.Parameters.AddWithValue("@Now", DateTime.Now);
-            cmd.Parameters.AddWithValue("@User", "ADMIN");
-            cmd.Parameters.AddWithValue("@Barcode", barcode);
-
-            return cmd.ExecuteNonQuery() > 0;
+            return Write(HttpMethod.Post, "api/Product/AddQuantity", new
+            {
+                Barcode = barcode,
+                Delta = delta,
+                UserName
+            });
         }
 
-        // Returns the OpeningStock currently stored for a product (0 if NULL / not found).
-        public double GetOpeningStockById(long id)
+        // ─── SET QUANTITY (absolute set, used by the edit form) ───────────────
+        // PUT api/Product/SetQuantity
+        // GET api/Product/GetByBarcode/{barcode} -> display model (with quantity + batches)
+        public ProductDisplayModel? GetDisplayByBarcode(string barcode)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
+            var r = ReadOrThrow($"api/Product/GetByBarcode/{Uri.EscapeDataString(barcode)}", allowNotFound: true);
+            if (r.Status == HttpStatusCode.NotFound) return null;
 
-            using var cmd = new MySqlCommand(
-                "SELECT OpeningStock FROM MProducts WHERE Id = @Id", conn);
-            cmd.Parameters.AddWithValue("@Id", id);
-
-            var result = cmd.ExecuteScalar();
-            return (result == null || result == DBNull.Value) ? 0 : Convert.ToDouble(result);
+            var dto = Deserialize<ProductApiDto>(r.Body);
+            return dto == null ? null : ToDisplay(dto);
         }
-
-        // ─── SET QUANTITY (absolute set, used by the edit form) ───────────────────
         public bool SetProductQuantity(string barcode, long quantity)
         {
             if (string.IsNullOrWhiteSpace(barcode) || quantity < 0) return false;
 
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-
-            using var cmd = new MySqlCommand(@"
-        INSERT INTO ProductQuantity
-            (Barcode, Quantity, MinimumSellingQuantity, createdDate, createdBy, ModifiedDate, ModifiedBy)
-        VALUES
-            (@Barcode, @Quantity, 1, @Now, @User, @Now, @User)
-        ON DUPLICATE KEY UPDATE
-            Quantity     = @Quantity,
-            ModifiedDate = @Now,
-            ModifiedBy   = @User", conn);
-
-            cmd.Parameters.AddWithValue("@Barcode", barcode);
-            cmd.Parameters.AddWithValue("@Quantity", quantity);
-            cmd.Parameters.AddWithValue("@Now", DateTime.Now);
-            cmd.Parameters.AddWithValue("@User", "ADMIN");
-
-            return cmd.ExecuteNonQuery() > 0;
-        }
-
-        public string? GetLastBarcode()
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-
-            using var cmd = new MySqlCommand(
-                "SELECT Barcode FROM MProducts ORDER BY Id DESC LIMIT 1", conn);
-
-            var result = cmd.ExecuteScalar();
-            return (result == null || result == DBNull.Value) ? null : result.ToString();
-        }
-
-        // ─── BULK DISCOUNT: update only DiscountPercentage + RetailSalePrice ──────
-        public bool UpdateDiscountAndSalePrice(long id, double discountPercentage, decimal retailSalePrice)
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-
-            using var cmd = new MySqlCommand(@"
-        UPDATE MProducts
-        SET    DiscountPercentage = @Discount,
-               RetailSalePrice    = @Sale,
-               modifiedDate       = @Now,
-               modifiedBy         = @User
-        WHERE  Id = @Id", conn);
-
-            cmd.Parameters.AddWithValue("@Discount", discountPercentage);
-            cmd.Parameters.AddWithValue("@Sale", retailSalePrice);
-            cmd.Parameters.AddWithValue("@Now", DateTime.Now);
-            cmd.Parameters.AddWithValue("@User", "ADMIN");
-            cmd.Parameters.AddWithValue("@Id", id);
-
-            return cmd.ExecuteNonQuery() > 0;
-        }
-
-        // ─── GET LAST AUTO-GENERATED BARCODE ──────────────────────────────────
-        // Used to generate the next sequential barcode (e.g. "GR7809" -> "GR7810").
-        // Only barcodes matching "letters followed by digits" count as part of
-        // the auto-increment sequence; purely numeric (scanned) barcodes are skipped.
-        public string? GetLastAutoBarcode()
-        {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-
-            using var cmd = new MySqlCommand(
-                "SELECT Barcode FROM MProducts ORDER BY Id DESC", conn);
-            using var reader = cmd.ExecuteReader();
-
-            while (reader.Read())
+            return Write(HttpMethod.Put, "api/Product/SetQuantity", new
             {
-                string barcode = reader["Barcode"]?.ToString() ?? "";
-                if (System.Text.RegularExpressions.Regex.IsMatch(barcode, @"^[A-Za-z]+\d+$"))
-                    return barcode;
-            }
-
-            return null;
+                Barcode = barcode,
+                Quantity = quantity,
+                UserName
+            });
         }
     }
 }

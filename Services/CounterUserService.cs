@@ -1,121 +1,68 @@
-using MySql.Data.MySqlClient;
 using MyWPFCRUDApp.Models;
 using System;
 using System.Collections.Generic;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace MyWPFCRUDApp.Services
 {
-    // CRUD for MCounterUser — the users (and their passwords) assigned to a counter.
+    // CRUD for MCounterUser — the users (and their passwords) assigned to a counter,
+    // now via the REST API.
     public class CounterUserService
     {
-        private string Con => DatabaseHelper.ConnectionString;
-
-        public bool InsertCounterUser(MCounterUser cu)
+        // One shared HttpClient for the whole app (don't create one per call).
+        // If CounterService already has one, move it to a shared ApiClient class
+        // and use it from both services.
+        private static readonly HttpClient Http = new()
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"INSERT INTO MCounterUser (
-                CounterId,
-                UserId,
-                Password,
-                CreatedBy,
-                CreatedDate,
-                ModifiedBy,
-                ModifiedDate
-            )
-            VALUES (
-                @CounterId,
-                @UserId,
-                @Password,
-                @CreatedBy,
-                @CreatedDate,
-                @ModifiedBy,
-                @ModifiedDate
-            )";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@CounterId", cu.CounterId);
-            cmd.Parameters.AddWithValue("@UserId", cu.UserId);
-            cmd.Parameters.AddWithValue("@Password", cu.Password);
-            cmd.Parameters.AddWithValue("@CreatedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@CreatedDate", DateTime.Now);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            cmd.Parameters.AddWithValue("@ModifiedDate", DateTime.Now);
-            return cmd.ExecuteNonQuery() > 0;
+            BaseAddress = new Uri("https://gripstyleapi.runasp.net/"), // keep the trailing slash
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+
+        private const string Route = "api/counteruser";
+
+        public async Task<bool> InsertCounterUserAsync(MCounterUser cu)
+        {
+            var response = await Http.PostAsJsonAsync(
+                Route,
+                new { cu.CounterId, cu.UserId, cu.Password },
+                JsonOpts);
+            return response.IsSuccessStatusCode;
         }
 
-        public List<MCounterUser> GetCounterUsers(long counterId)
+        public async Task<List<MCounterUser>> GetCounterUsersAsync(long counterId)
         {
-            var list = new List<MCounterUser>();
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"SELECT
-                cu.Id,
-                cu.CounterId,
-                cu.UserId,
-                cu.Password,
-                u.UserName
-            FROM MCounterUser cu
-            INNER JOIN MUser u ON cu.UserId = u.Id
-            WHERE cu.CounterId = @CounterId
-            ORDER BY u.UserName";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@CounterId", counterId);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                list.Add(new MCounterUser
-                {
-                    Id = reader.GetInt64("Id"),
-                    CounterId = reader.GetInt64("CounterId"),
-                    UserId = reader.GetInt64("UserId"),
-                    Password = reader.GetString("Password"),
-                    UserName = reader.GetString("UserName"),
-                });
-            }
-            return list;
+            var list = await Http.GetFromJsonAsync<List<MCounterUser>>(
+                $"{Route}/counter/{counterId}", JsonOpts);
+            return list ?? new List<MCounterUser>();
         }
 
-        public bool UpdateCounterUser(MCounterUser cu)
+        public async Task<bool> UpdateCounterUserAsync(MCounterUser cu)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"UPDATE MCounterUser SET
-                UserId = @UserId,
-                Password = @Password,
-                ModifiedBy = @ModifiedBy,
-                ModifiedDate = CURRENT_TIMESTAMP
-            WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", cu.Id);
-            cmd.Parameters.AddWithValue("@UserId", cu.UserId);
-            cmd.Parameters.AddWithValue("@Password", cu.Password);
-            cmd.Parameters.AddWithValue("@ModifiedBy", "ADMIN");
-            return cmd.ExecuteNonQuery() > 0;
+            var response = await Http.PutAsJsonAsync(
+                $"{Route}/{cu.Id}",
+                new { cu.CounterId, cu.UserId, cu.Password },
+                JsonOpts);
+            return response.IsSuccessStatusCode;
         }
 
-        public bool DeleteCounterUser(long id)
+        public async Task<bool> DeleteCounterUserAsync(long id)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"DELETE FROM MCounterUser WHERE Id = @Id";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@Id", id);
-            return cmd.ExecuteNonQuery() > 0;
+            var response = await Http.DeleteAsync($"{Route}/{id}");
+            return response.IsSuccessStatusCode;
         }
 
         // Stops the same user being assigned to the same counter twice.
         // Pass the current row's Id as excludeId when checking during an update.
-        public bool ExistsForCounterAndUser(long counterId, long userId, long excludeId = 0)
+        public async Task<bool> ExistsForCounterAndUserAsync(long counterId, long userId, long excludeId = 0)
         {
-            using var conn = new MySqlConnection(Con);
-            conn.Open();
-            var sql = @"SELECT COUNT(*) FROM MCounterUser
-                WHERE CounterId = @CounterId AND UserId = @UserId AND Id <> @ExcludeId";
-            var cmd = new MySqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@CounterId", counterId);
-            cmd.Parameters.AddWithValue("@UserId", userId);
-            cmd.Parameters.AddWithValue("@ExcludeId", excludeId);
-            return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
+            return await Http.GetFromJsonAsync<bool>(
+                $"{Route}/exists?counterId={counterId}&userId={userId}&excludeId={excludeId}",
+                JsonOpts);
         }
     }
 }

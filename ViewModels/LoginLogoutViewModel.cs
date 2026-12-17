@@ -4,6 +4,7 @@ using MyWPFCRUDApp.Services;
 using System;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Input;
 
 namespace MyWPFCRUDApp.ViewModels
@@ -54,8 +55,8 @@ namespace MyWPFCRUDApp.ViewModels
                         LogoutTime = value.LogoutTime,
                         Settlement = value.Settlement
                     };
-                    SelectedCounter = Counters.FirstOrDefault(c => c.Id == value.CounterId);
-                    SelectedUser = Users.FirstOrDefault(u => u.Id == value.UserId);
+                    SelectedCounter = Counters?.FirstOrDefault(c => c.Id == value.CounterId);
+                    SelectedUser = Users?.FirstOrDefault(u => u.Id == value.UserId);
                 }
             }
         }
@@ -81,11 +82,28 @@ namespace MyWPFCRUDApp.ViewModels
             set => SetProperty(ref _selectedUser, value);
         }
 
-        public void LoadData()
+        private static void ShowError(Exception ex)
         {
-            Counters = new ObservableCollection<MCounterNew>(_loginLogoutService.GetCounters());
-            Users = new ObservableCollection<MUser>(_loginLogoutService.GetUsers());
-            LoginLogouts = new ObservableCollection<MLoginLogout>(_loginLogoutService.GetLoginLogouts());
+            System.Windows.MessageBox.Show(
+                "Could not reach the server. Please check your connection and try again.\n\n" + ex.Message,
+                "Error");
+        }
+
+        // Kept so any existing caller of LoadData() still compiles.
+        public void LoadData() => _ = LoadDataAsync();
+
+        public async Task LoadDataAsync()
+        {
+            try
+            {
+                Counters = new ObservableCollection<MCounterNew>(await _loginLogoutService.GetCountersAsync());
+                Users = new ObservableCollection<MUser>(await _loginLogoutService.GetUsersAsync());
+                LoginLogouts = new ObservableCollection<MLoginLogout>(await _loginLogoutService.GetLoginLogoutsAsync());
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex);
+            }
         }
 
         private void Reset()
@@ -96,7 +114,7 @@ namespace MyWPFCRUDApp.ViewModels
             SelectedUser = null;
         }
 
-        private void Save()
+        private async Task SaveAsync()
         {
             if (SelectedCounter == null)
             {
@@ -112,33 +130,58 @@ namespace MyWPFCRUDApp.ViewModels
             CurrentLoginLogout.CounterId = SelectedCounter.Id;
             CurrentLoginLogout.UserId = SelectedUser.Id;
 
-            bool success;
-            if (CurrentLoginLogout.Id <= 0)
+            try
             {
-                if (CurrentLoginLogout.LoginTime == default)
-                    CurrentLoginLogout.LoginTime = DateTime.Now;
-                success = _loginLogoutService.InsertLoginLogout(CurrentLoginLogout);
-            }
-            else
-                success = _loginLogoutService.UpdateLoginLogout(CurrentLoginLogout);
+                bool success;
+                if (CurrentLoginLogout.Id <= 0)
+                {
+                    if (CurrentLoginLogout.LoginTime == default)
+                        CurrentLoginLogout.LoginTime = DateTime.Now;
+                    success = await _loginLogoutService.InsertLoginLogoutAsync(CurrentLoginLogout);
+                }
+                else
+                {
+                    success = await _loginLogoutService.UpdateLoginLogoutAsync(CurrentLoginLogout);
+                }
 
-            if (success)
+                if (success)
+                {
+                    await LoadDataAsync();
+                    Reset();
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show("The record could not be saved.");
+                }
+            }
+            catch (Exception ex)
             {
-                LoadData();
-                Reset();
+                ShowError(ex);
             }
         }
 
-        private void Delete()
+        private async Task DeleteAsync()
         {
+            if (SelectedLoginLogout == null) return;
+
             var result = System.Windows.MessageBox.Show("Are you sure you want to delete this record?", "Confirm Delete", System.Windows.MessageBoxButton.YesNo);
-            if (result == System.Windows.MessageBoxResult.Yes)
+            if (result != System.Windows.MessageBoxResult.Yes) return;
+
+            try
             {
-                if (_loginLogoutService.DeleteLoginLogout(SelectedLoginLogout.Id))
+                if (await _loginLogoutService.DeleteLoginLogoutAsync(SelectedLoginLogout.Id))
                 {
-                    LoadData();
+                    await LoadDataAsync();
                     Reset();
                 }
+                else
+                {
+                    System.Windows.MessageBox.Show("The record could not be deleted.");
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex);
             }
         }
 
@@ -147,11 +190,11 @@ namespace MyWPFCRUDApp.ViewModels
             CurrentLoginLogout = new MLoginLogout { LoginTime = DateTime.Now };
             _loginLogoutService = new LoginLogoutService();
 
-            LoginLogoutSaveCommand = new RelayCommand(_ => Save());
-            LoginLogoutDeleteCommand = new RelayCommand(_ => Delete(), _ => SelectedLoginLogout != null);
+            LoginLogoutSaveCommand = new RelayCommand(async _ => await SaveAsync());
+            LoginLogoutDeleteCommand = new RelayCommand(async _ => await DeleteAsync(), _ => SelectedLoginLogout != null);
             LoginLogoutResetCommand = new RelayCommand(_ => Reset());
 
-            LoadData();
+            _ = LoadDataAsync();
         }
     }
 }
